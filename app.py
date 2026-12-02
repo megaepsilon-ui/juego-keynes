@@ -112,20 +112,50 @@ st.markdown("""
         color: #FFFFFF !important;
     }
 
-    /* --- BANNER SUPERIOR INSTITUCIONAL (ESTILO HERO economia.epn.edu.ec) --- */
+    /* --- BANNER SUPERIOR INSTITUCIONAL CON LOS 4 LOGOTIPOS OFICIALES --- */
+    .dec-header-card {
+        border-radius: 16px;
+        margin-bottom: 16px;
+        box-shadow: 0 14px 34px rgba(24, 36, 62, 0.16);
+        border: 1px solid #E2E8F0;
+        border-bottom: 5px solid #E96132;
+        overflow: hidden;
+        background: #FFFFFF;
+    }
+    .dec-logos-bar {
+        background: #FFFFFF;
+        padding: 12px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: space-around;
+        gap: 18px;
+        flex-wrap: nowrap;
+        border-bottom: 2px solid #EEF2F8;
+    }
+    .dec-logos-bar .logo-item {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex: 1 1 auto;
+    }
+    .dec-logos-bar .logo-item:not(:last-child) {
+        border-right: 1px solid #E2E8F0;
+        padding-right: 18px;
+    }
+    .dec-logos-bar img {
+        height: 62px;
+        max-width: 100%;
+        width: auto;
+        object-fit: contain;
+        display: block;
+    }
     .dec-hero-banner {
         background: linear-gradient(125deg, #18243E 0%, #190F47 65%, #3D1A4A 100%);
-        border-radius: 16px;
-        padding: 20px 26px;
-        margin-bottom: 16px;
+        padding: 18px 26px;
         display: flex;
         align-items: center;
         justify-content: space-between;
-        gap: 20px;
-        box-shadow: 0 14px 34px rgba(24, 36, 62, 0.18);
-        border-bottom: 5px solid #E96132;
-        position: relative;
-        overflow: hidden;
+        gap: 16px;
     }
     .dec-hero-badge {
         display: inline-block;
@@ -142,7 +172,7 @@ st.markdown("""
     .dec-hero-title {
         font-family: 'Varela Round', 'Segoe UI', sans-serif !important;
         color: #FFFFFF !important;
-        font-size: 1.8rem;
+        font-size: 1.75rem;
         font-weight: 700;
         margin: 0 0 4px 0 !important;
         line-height: 1.2;
@@ -152,19 +182,24 @@ st.markdown("""
         font-size: 0.94rem;
         margin: 0 !important;
     }
-    .dec-hero-logo-box {
+    /* Rejilla 2x2 de logos en la barra lateral */
+    .sb-logos-card {
         background: #FFFFFF;
-        padding: 10px 14px;
         border-radius: 12px;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
-        flex-shrink: 0;
-        display: flex;
+        padding: 10px;
+        margin-bottom: 12px;
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
         align-items: center;
-        justify-content: center;
+        justify-items: center;
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
     }
-    .dec-hero-logo-box img {
-        height: 66px;
+    .sb-logos-card img {
+        height: 46px;
+        max-width: 100%;
         width: auto;
+        object-fit: contain;
         display: block;
     }
 
@@ -199,14 +234,21 @@ st.markdown("""
     }
 
     @media (max-width: 640px) {
+        .dec-logos-bar {
+            padding: 8px 10px;
+            gap: 8px;
+        }
+        .dec-logos-bar .logo-item:not(:last-child) {
+            padding-right: 8px;
+        }
+        .dec-logos-bar img {
+            height: 38px;
+        }
         .dec-hero-banner {
-            padding: 15px 16px;
+            padding: 14px 16px;
         }
         .dec-hero-title {
-            font-size: 1.32rem;
-        }
-        .dec-hero-logo-box img {
-            height: 48px;
+            font-size: 1.3rem;
         }
         .dec-step {
             flex: 1 1 45%;
@@ -331,27 +373,40 @@ MAX_RONDAS = 5
 DEFAULT_CUPO = 20
 DEFAULT_APP_URL = st.secrets.get("APP_URL", "https://juego-keynes-epn.streamlit.app/")
 
+LOGOS_INSTITUCIONALES = [
+    ("logo_semana_economia.png", "Semana de la Economía"),
+    ("logo_dec.png", "Departamento de Economía Cuantitativa - DeC"),
+    ("logo_facultad_ciencias.png", "Facultad de Ciencias - EPN"),
+    ("logo_epn.png", "Escuela Politécnica Nacional"),
+]
+
 @st.cache_data
-def get_logo_b64():
-    if os.path.exists("logo_dec.png"):
-        with open("logo_dec.png", "rb") as f:
-            return base64.b64encode(f.read()).decode("utf-8")
-    return ""
+def cargar_logos_b64():
+    resultado = []
+    for archivo, alt in LOGOS_INSTITUCIONALES:
+        if os.path.exists(archivo):
+            with open(archivo, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("utf-8")
+            resultado.append((b64, alt))
+    return resultado
 
 def render_encabezado_institucional(titulo, subtitulo):
-    logo_b64 = get_logo_b64()
-    logo_html = (
-        f'<div class="dec-hero-logo-box"><img src="data:image/png;base64,{logo_b64}" alt="Logo DeC EPN"></div>'
-        if logo_b64 else ""
-    )
+    logos = cargar_logos_b64()
+    logos_items = "".join([
+        f'<div class="logo-item"><img src="data:image/png;base64,{b64}" alt="{alt}" title="{alt}"></div>'
+        for b64, alt in logos
+    ])
+    barra_logos = f'<div class="dec-logos-bar">{logos_items}</div>' if logos_items else ""
     st.markdown(f"""
-    <div class="dec-hero-banner">
-        <div>
-            <div class="dec-hero-badge">Departamento de Economía Cuantitativa · EPN</div>
-            <div class="dec-hero-title">{titulo}</div>
-            <p class="dec-hero-sub">{subtitulo}</p>
+    <div class="dec-header-card">
+        {barra_logos}
+        <div class="dec-hero-banner">
+            <div>
+                <div class="dec-hero-badge">Semana de la Economía · DeC · Facultad de Ciencias · EPN</div>
+                <div class="dec-hero-title">{titulo}</div>
+                <p class="dec-hero-sub">{subtitulo}</p>
+            </div>
         </div>
-        {logo_html}
     </div>
     """, unsafe_allow_html=True)
 
@@ -799,12 +854,13 @@ def mostrar_resumen_final_estudiante(juego, cedula, estudiante):
 # ==============================================================================
 # BARRA LATERAL: CONFIGURACIÓN Y NAVEGACIÓN
 # ==============================================================================
-col_sb1, col_sb2 = st.sidebar.columns([1, 1])
-with col_sb1:
-    st.image("https://upload.wikimedia.org/wikipedia/commons/8/8c/Escudo_de_la_Escuela_Polit%C3%A9cnica_Nacional.png", width=75)
-with col_sb2:
-    if os.path.exists("logo_dec.png"):
-        st.image("logo_dec.png", width=78)
+logos_sb = cargar_logos_b64()
+if logos_sb:
+    imgs_sb = "".join([
+        f'<img src="data:image/png;base64,{b64}" alt="{alt}" title="{alt}">'
+        for b64, alt in logos_sb
+    ])
+    st.sidebar.markdown(f'<div class="sb-logos-card">{imgs_sb}</div>', unsafe_allow_html=True)
 
 st.sidebar.title("Laboratorio Keynes")
 rol = st.sidebar.radio("Modo de vista:", ["👨‍🎓 Estudiante", "👨‍🏫 Profesor (Proyector)"])
