@@ -506,7 +506,8 @@ def init_db():
                 estado TEXT DEFAULT 'abierta',
                 fase TEXT DEFAULT 'inscripcion',
                 cupo_por_uni INTEGER DEFAULT 1,
-                solo_profesor_avanza INTEGER DEFAULT 1
+                solo_profesor_avanza INTEGER DEFAULT 0,
+                auto_avanza_migrated INTEGER DEFAULT 1
             )
         """)
         # Migraciones seguras si la base de datos proviene de una versión previa
@@ -522,7 +523,10 @@ def init_db():
         if "cupo_por_uni" not in cols_est:
             conn.execute(f"ALTER TABLE estado_sesion ADD COLUMN cupo_por_uni INTEGER DEFAULT {CUPO_POR_UNI_DEFAULT}")
         if "solo_profesor_avanza" not in cols_est:
-            conn.execute("ALTER TABLE estado_sesion ADD COLUMN solo_profesor_avanza INTEGER DEFAULT 1")
+            conn.execute("ALTER TABLE estado_sesion ADD COLUMN solo_profesor_avanza INTEGER DEFAULT 0")
+        if "auto_avanza_migrated" not in cols_est:
+            conn.execute("ALTER TABLE estado_sesion ADD COLUMN auto_avanza_migrated INTEGER DEFAULT 0")
+            conn.execute("UPDATE estado_sesion SET solo_profesor_avanza = 0, auto_avanza_migrated = 1")
 
 init_db()
 
@@ -587,16 +591,16 @@ def sincronizar_estado_juego(juego):
         ).fetchone()
         if not row:
             conn.execute(
-                """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza)
-                   VALUES (?, 1, 'abierta', 'inscripcion', ?, 1)""",
+                """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza, auto_avanza_migrated)
+                   VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1)""",
                 (juego, CUPO_POR_UNI_DEFAULT)
             )
-            ronda_activa, fase, cupo_por_uni, solo_prof = 1, "inscripcion", CUPO_POR_UNI_DEFAULT, 1
+            ronda_activa, fase, cupo_por_uni, solo_prof = 1, "inscripcion", CUPO_POR_UNI_DEFAULT, 0
         else:
             ronda_activa = int(row[0] or 1)
             fase = str(row[1] or "inscripcion")
             cupo_por_uni = max(1, int(row[2] or CUPO_POR_UNI_DEFAULT))
-            solo_prof = int(row[3]) if row[3] is not None else 1
+            solo_prof = int(row[3]) if row[3] is not None else 0
 
         rows_uni = conn.execute(
             "SELECT universidad, COUNT(*) FROM participantes WHERE juego = ? GROUP BY universidad",
@@ -678,8 +682,8 @@ def sincronizar_estado_juego(juego):
 def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, solo_profesor_avanza=None):
     with get_conn() as conn:
         conn.execute(
-            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza)
-               VALUES (?, 1, 'abierta', 'inscripcion', ?, 1)
+            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza, auto_avanza_migrated)
+               VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1)
                ON CONFLICT(juego) DO NOTHING""",
             (juego, CUPO_POR_UNI_DEFAULT)
         )
@@ -705,13 +709,14 @@ def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_
             conn.execute("DELETE FROM respuestas WHERE juego = ?", (juego,))
             conn.execute("DELETE FROM listos_ronda WHERE juego = ?", (juego,))
         conn.execute(
-            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza)
-               VALUES (?, 1, 'abierta', 'inscripcion', ?, 1)
+            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza, auto_avanza_migrated)
+               VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1)
                ON CONFLICT(juego) DO UPDATE SET
                    ronda_activa = 1,
                    estado = 'abierta',
                    fase = 'inscripcion',
-                   cupo_por_uni = excluded.cupo_por_uni""",
+                   cupo_por_uni = excluded.cupo_por_uni,
+                   solo_profesor_avanza = 0""",
             (juego, max(1, int(mantener_cupo_uni)))
         )
 
@@ -1215,9 +1220,9 @@ else:
 
             with cfg_c2:
                 solo_prof_nuevo = st.toggle(
-                    "🎛️ Activar siguiente ronda manualmente (Profesor)",
+                    "🎛️ Pausar entre rondas (esperar al profesor)",
                     value=estado_global["solo_profesor_avanza"],
-                    help="Activado (recomendado para evento con proyector): tras mostrar resultados en el Paso 5, el profesor decide cuándo activar la siguiente ronda."
+                    help="Desactivado (por defecto): la siguiente ronda se activa automáticamente apenas todos los estudiantes marcan que están listos. Actívalo solo si deseas pausar entre rondas para debatir."
                 )
                 if bool(solo_prof_nuevo) != bool(estado_global["solo_profesor_avanza"]):
                     actualizar_sesion(juego, solo_profesor_avanza=solo_prof_nuevo)
