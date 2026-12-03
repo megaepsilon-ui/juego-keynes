@@ -370,7 +370,13 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 MAX_RONDAS = 5
-DEFAULT_CUPO = 20
+CUPO_POR_UNI_DEFAULT = 1
+UNIVERSIDADES = [
+    "Escuela Politécnica Nacional",
+    "Universidad de las Fuerzas Armadas",
+    "Universidad San Francisco de Quito",
+    "Universidad Central del Ecuador",
+]
 DEFAULT_APP_URL = st.secrets.get("APP_URL", "https://juego-keynes-epn.streamlit.app/")
 
 LOGOS_INSTITUCIONALES = [
@@ -499,7 +505,7 @@ def init_db():
                 ronda_activa INTEGER DEFAULT 1,
                 estado TEXT DEFAULT 'abierta',
                 fase TEXT DEFAULT 'inscripcion',
-                cupo_estudiantes INTEGER DEFAULT 20,
+                cupo_por_uni INTEGER DEFAULT 1,
                 solo_profesor_avanza INTEGER DEFAULT 1
             )
         """)
@@ -513,45 +519,99 @@ def init_db():
         cols_est = [c[1] for c in conn.execute("PRAGMA table_info(estado_sesion)").fetchall()]
         if "fase" not in cols_est:
             conn.execute("ALTER TABLE estado_sesion ADD COLUMN fase TEXT DEFAULT 'inscripcion'")
-        if "cupo_estudiantes" not in cols_est:
-            conn.execute(f"ALTER TABLE estado_sesion ADD COLUMN cupo_estudiantes INTEGER DEFAULT {DEFAULT_CUPO}")
+        if "cupo_por_uni" not in cols_est:
+            conn.execute(f"ALTER TABLE estado_sesion ADD COLUMN cupo_por_uni INTEGER DEFAULT {CUPO_POR_UNI_DEFAULT}")
         if "solo_profesor_avanza" not in cols_est:
             conn.execute("ALTER TABLE estado_sesion ADD COLUMN solo_profesor_avanza INTEGER DEFAULT 1")
 
 init_db()
 
+def inscribir_participante(juego, cedula_in, nombre_in, universidad_in):
+    """
+    Registra a un participante respetando estrictamente el límite de cupo_por_uni
+    (por defecto: 1 estudiante por universidad). Permite reconexión si la misma cédula ya estaba inscrita.
+    """
+    with get_conn() as conn:
+        row_cfg = conn.execute(
+            "SELECT cupo_por_uni FROM estado_sesion WHERE juego = ?", (juego,)
+        ).fetchone()
+        cupo_uni = max(1, int(row_cfg[0])) if (row_cfg and row_cfg[0] is not None) else CUPO_POR_UNI_DEFAULT
+
+        existente = conn.execute(
+            "SELECT universidad FROM participantes WHERE juego = ? AND cedula = ?",
+            (juego, cedula_in)
+        ).fetchone()
+
+        if existente:
+            # Si intenta cambiarse a otra universidad, validar disponibilidad en la nueva
+            if existente[0] != universidad_in:
+                ocupados = conn.execute(
+                    "SELECT COUNT(*) FROM participantes WHERE juego = ? AND universidad = ? AND cedula != ?",
+                    (juego, universidad_in, cedula_in)
+                ).fetchone()[0]
+                if ocupados >= cupo_uni:
+                    txt_lim = "1 estudiante" if cupo_uni == 1 else f"{cupo_uni} estudiantes"
+                    return False, f"⚠️ **{universidad_in}** ya tiene su cupo completo ({ocupados}/{cupo_uni}). Solo se permite **{txt_lim} por universidad**."
+            conn.execute(
+                "UPDATE participantes SET estudiante = ?, universidad = ? WHERE juego = ? AND cedula = ?",
+                (nombre_in, universidad_in, juego, cedula_in)
+            )
+            return True, "Datos actualizados."
+        else:
+            ocupados = conn.execute(
+                "SELECT COUNT(*) FROM participantes WHERE juego = ? AND universidad = ?",
+                (juego, universidad_in)
+            ).fetchone()[0]
+            if ocupados >= cupo_uni:
+                txt_lim = "1 estudiante" if cupo_uni == 1 else f"{cupo_uni} estudiantes"
+                return False, f"⚠️ **{universidad_in}** ya cuenta con su representante inscrito ({ocupados}/{cupo_uni}). Solo se permite **{txt_lim} por universidad**."
+            conn.execute(
+                "INSERT INTO participantes (juego, cedula, estudiante, universidad) VALUES (?, ?, ?, ?)",
+                (juego, cedula_in, nombre_in, universidad_in)
+            )
+            return True, "Inscripción exitosa."
+
 def sincronizar_estado_juego(juego):
     """
     Evalúa y actualiza automáticamente las transiciones del protocolo de 6 etapas:
-    - Etapa 1 & 2 ('inscripcion') -> Etapa 3 ('jugando', Ronda 1) al llegar a cupo_estudiantes inscritos.
-    - Etapa 3 & 4 ('jugando')     -> Etapa 5 ('resultados') al llegar a cupo_estudiantes jugadas en la ronda.
+    - Restricción: cupo_por_uni (por defecto 1 estudiante por cada una de las 4 universidades = 4 total).
+    - Etapa 1 & 2 ('inscripcion') -> Etapa 3 ('jugando', Ronda 1) al completarse el cupo de las 4 universidades.
+    - Etapa 3 & 4 ('jugando')     -> Etapa 5 ('resultados') cuando todos los participantes inscritos juegan la ronda.
     - Etapa 5 & 6 ('resultados')  -> Etapa 3 ('jugando', Ronda r+1) cuando el profesor la activa
                                      (o automáticamente si solo_profesor_avanza=0 y todos marcan Listo).
     """
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT ronda_activa, fase, cupo_estudiantes, solo_profesor_avanza FROM estado_sesion WHERE juego = ?",
+            "SELECT ronda_activa, fase, cupo_por_uni, solo_profesor_avanza FROM estado_sesion WHERE juego = ?",
             (juego,)
         ).fetchone()
         if not row:
             conn.execute(
-                """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_estudiantes, solo_profesor_avanza)
+                """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza)
                    VALUES (?, 1, 'abierta', 'inscripcion', ?, 1)""",
-                (juego, DEFAULT_CUPO)
+                (juego, CUPO_POR_UNI_DEFAULT)
             )
-            ronda_activa, fase, cupo, solo_prof = 1, "inscripcion", DEFAULT_CUPO, 1
+            ronda_activa, fase, cupo_por_uni, solo_prof = 1, "inscripcion", CUPO_POR_UNI_DEFAULT, 1
         else:
             ronda_activa = int(row[0] or 1)
             fase = str(row[1] or "inscripcion")
-            cupo = max(1, int(row[2] or DEFAULT_CUPO))
+            cupo_por_uni = max(1, int(row[2] or CUPO_POR_UNI_DEFAULT))
             solo_prof = int(row[3]) if row[3] is not None else 1
 
-        num_inscritos = conn.execute(
-            "SELECT COUNT(*) FROM participantes WHERE juego = ?", (juego,)
-        ).fetchone()[0]
+        rows_uni = conn.execute(
+            "SELECT universidad, COUNT(*) FROM participantes WHERE juego = ? GROUP BY universidad",
+            (juego,)
+        ).fetchall()
+        mapa_uni = {u: 0 for u in UNIVERSIDADES}
+        for u_nombre, cnt in rows_uni:
+            mapa_uni[u_nombre] = int(cnt)
 
-        # Transición automática Etapa 2 -> Etapa 3: Todos los participantes esperados se inscribieron
-        if fase == "inscripcion" and num_inscritos >= cupo:
+        num_inscritos = sum(cnt for _, cnt in rows_uni)
+        cupo_total_inscripcion = len(UNIVERSIDADES) * cupo_por_uni
+        todas_unis_completas = all(mapa_uni.get(u, 0) >= cupo_por_uni for u in UNIVERSIDADES)
+
+        # Transición automática Etapa 2 -> Etapa 3: Todas las universidades tienen su representante inscrito
+        if fase == "inscripcion" and todas_unis_completas:
             fase = "jugando"
             ronda_activa = 1
             conn.execute(
@@ -559,13 +619,17 @@ def sincronizar_estado_juego(juego):
                 (juego,)
             )
 
+        # Una vez iniciado el juego, se espera a todos los participantes inscritos (p.ej. los 4 representantes,
+        # o los presentes si el profesor inició manualmente con menos universidades)
+        meta_participantes = cupo_total_inscripcion if fase == "inscripcion" else max(1, num_inscritos)
+
         num_respuestas = conn.execute(
             "SELECT COUNT(*) FROM respuestas WHERE juego = ? AND ronda = ?",
             (juego, ronda_activa)
         ).fetchone()[0]
 
-        # Transición automática Etapa 4 -> Etapa 5: Todos los participantes jugaron la ronda activa
-        if fase == "jugando" and num_respuestas >= cupo:
+        # Transición automática Etapa 4 -> Etapa 5: Todos los participantes inscritos jugaron la ronda activa
+        if fase == "jugando" and num_inscritos > 0 and num_respuestas >= meta_participantes:
             fase = "resultados"
             conn.execute(
                 "UPDATE estado_sesion SET fase = 'resultados', estado = 'cerrada' WHERE juego = ?",
@@ -578,7 +642,7 @@ def sincronizar_estado_juego(juego):
         ).fetchone()[0]
 
         # Transición opcional Etapa 5 -> Etapa 6 -> Etapa 3 (si el modo automático está habilitado)
-        if fase == "resultados" and not solo_prof and num_listos >= cupo:
+        if fase == "resultados" and not solo_prof and num_inscritos > 0 and num_listos >= meta_participantes:
             if ronda_activa < MAX_RONDAS:
                 ronda_activa += 1
                 fase = "jugando"
@@ -601,32 +665,35 @@ def sincronizar_estado_juego(juego):
     return {
         "ronda_activa": ronda_activa,
         "fase": fase,
-        "cupo": cupo,
+        "cupo_por_uni": cupo_por_uni,
+        "cupo_inscripcion": cupo_total_inscripcion,
+        "cupo": meta_participantes,
+        "inscritos_por_uni": mapa_uni,
         "solo_profesor_avanza": bool(solo_prof),
         "num_inscritos": num_inscritos,
         "num_respuestas": num_respuestas,
         "num_listos": num_listos,
     }
 
-def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo=None, solo_profesor_avanza=None):
+def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, solo_profesor_avanza=None):
     with get_conn() as conn:
         conn.execute(
-            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_estudiantes, solo_profesor_avanza)
+            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza)
                VALUES (?, 1, 'abierta', 'inscripcion', ?, 1)
                ON CONFLICT(juego) DO NOTHING""",
-            (juego, DEFAULT_CUPO)
+            (juego, CUPO_POR_UNI_DEFAULT)
         )
         if ronda_activa is not None:
             conn.execute("UPDATE estado_sesion SET ronda_activa = ? WHERE juego = ?", (int(ronda_activa), juego))
         if fase is not None:
             est_txt = "abierta" if fase == "jugando" else "cerrada"
             conn.execute("UPDATE estado_sesion SET fase = ?, estado = ? WHERE juego = ?", (fase, est_txt, juego))
-        if cupo is not None:
-            conn.execute("UPDATE estado_sesion SET cupo_estudiantes = ? WHERE juego = ?", (max(1, int(cupo)), juego))
+        if cupo_por_uni is not None:
+            conn.execute("UPDATE estado_sesion SET cupo_por_uni = ? WHERE juego = ?", (max(1, int(cupo_por_uni)), juego))
         if solo_profesor_avanza is not None:
             conn.execute("UPDATE estado_sesion SET solo_profesor_avanza = ? WHERE juego = ?", (1 if solo_profesor_avanza else 0, juego))
 
-def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo=DEFAULT_CUPO):
+def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_DEFAULT):
     with get_conn() as conn:
         if borrar_todo:
             conn.execute("DELETE FROM participantes")
@@ -638,14 +705,14 @@ def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo=DEFAULT_CUPO):
             conn.execute("DELETE FROM respuestas WHERE juego = ?", (juego,))
             conn.execute("DELETE FROM listos_ronda WHERE juego = ?", (juego,))
         conn.execute(
-            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_estudiantes, solo_profesor_avanza)
+            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza)
                VALUES (?, 1, 'abierta', 'inscripcion', ?, 1)
                ON CONFLICT(juego) DO UPDATE SET
                    ronda_activa = 1,
                    estado = 'abierta',
                    fase = 'inscripcion',
-                   cupo_estudiantes = excluded.cupo_estudiantes""",
-            (juego, max(1, int(mantener_cupo)))
+                   cupo_por_uni = excluded.cupo_por_uni""",
+            (juego, max(1, int(mantener_cupo_uni)))
         )
 
 # ==============================================================================
@@ -658,21 +725,33 @@ def render_sala_espera_inscripcion(juego, estudiante):
         st.rerun()
 
     inscritos = s["num_inscritos"]
-    cupo = s["cupo"]
+    cupo = s["cupo_inscripcion"]
+    cupo_u = s["cupo_por_uni"]
     faltan = max(0, cupo - inscritos)
     progreso = min(1.0, inscritos / cupo) if cupo > 0 else 0.0
 
     with st.container(border=True):
         st.markdown(f"### ⏳ Sala de Espera — ¡Bienvenido/a, {estudiante}!")
         st.write(
-            "Tu inscripción ha sido registrada con éxito. En cuanto se inscriban todos los participantes "
-            "(o el profesor dé inicio a la sesión), se habilitará automáticamente la **Ronda 1** en tu pantalla."
+            "Tu inscripción como representante de tu universidad fue registrada. En cuanto se inscriban "
+            "los representantes de las 4 universidades (o el profesor dé inicio a la sesión), "
+            "se habilitará automáticamente la **Ronda 1** en tu pantalla."
         )
         st.progress(progreso)
         c1, c2, c3 = st.columns(3)
-        c1.metric("👥 Estudiantes inscritos", f"{inscritos} / {cupo}")
-        c2.metric("⏳ Faltan por inscribirse", faltan)
+        c1.metric("🏛️ Representantes inscritos", f"{inscritos} / {cupo}")
+        c2.metric("⏳ Universidades pendientes", faltan)
         c3.metric("📡 Estado", "Esperando inicio")
+
+        st.divider()
+        st.markdown("##### 🏛️ Estado por universidad:")
+        cols_u = st.columns(2)
+        for idx, u_nom in enumerate(UNIVERSIDADES):
+            cnt_u = s["inscritos_por_uni"].get(u_nom, 0)
+            icono = "✅" if cnt_u >= cupo_u else "⏳"
+            estado_u = "Inscrito" if cnt_u >= cupo_u else "Pendiente"
+            cols_u[idx % 2].write(f"{icono} **{u_nom}:** {estado_u} ({cnt_u}/{cupo_u})")
+
         st.caption("🟢 Conectado en tiempo real — Esta pantalla se actualiza automáticamente cada 2 segundos.")
 
 @st.fragment(run_every=2)
@@ -938,23 +1017,37 @@ if rol == "👨‍🎓 Estudiante":
         # ------------------ ETAPA 1: INSCRIPCIÓN ------------------
         if not st.session_state["est_registrado"]:
             render_stepper(1)
-            st.subheader("1️⃣ Inscripción de Participante")
+            cupo_u = estado_actual["cupo_por_uni"]
+            txt_cupo_u = "1 estudiante por universidad" if cupo_u == 1 else f"{cupo_u} estudiantes por universidad"
+            st.subheader("1️⃣ Inscripción de Representante por Universidad")
             st.write(
-                f"Registra tus datos para ingresar a la sala del experimento "
-                f"(Inscritos actuales: **{estado_actual['num_inscritos']} / {estado_actual['cupo']}**)."
+                f"Registra tus datos para ingresar al experimento. **Restricción activa: {txt_cupo_u}** "
+                f"(Inscritos: **{estado_actual['num_inscritos']} / {estado_actual['cupo_inscripcion']}**)."
             )
+
+            # Mostrar disponibilidad en vivo de cada universidad
+            with st.container(border=True):
+                st.markdown("##### 🏛️ Cupos disponibles por universidad:")
+                u_cols = st.columns(2)
+                primera_disponible_idx = 0
+                encontro_disp = False
+                for i, u_nom in enumerate(UNIVERSIDADES):
+                    ocup = estado_actual["inscritos_por_uni"].get(u_nom, 0)
+                    lleno = ocup >= cupo_u
+                    if not lleno and not encontro_disp:
+                        primera_disponible_idx = i
+                        encontro_disp = True
+                    badge = f"🔴 Cupo lleno ({ocup}/{cupo_u})" if lleno else f"🟢 Disponible ({ocup}/{cupo_u})"
+                    u_cols[i % 2].markdown(f"**{u_nom}** — {badge}")
 
             with st.form("form_registro_estudiante"):
                 nombre_in = st.text_input("1. Nombre y Apellido:", placeholder="Ej: Juan Pérez").strip()
                 cedula_in = st.text_input("2. Cédula (10 dígitos):", max_chars=10, placeholder="Ej: 1712345678").strip()
                 universidad_in = st.selectbox(
                     "3. Universidad:",
-                    [
-                        "Escuela Politécnica Nacional",
-                        "Universidad de las Fuerzas Armadas",
-                        "Universidad San Francisco de Quito",
-                        "Universidad Central del Ecuador"
-                    ]
+                    UNIVERSIDADES,
+                    index=primera_disponible_idx,
+                    help="Solo puede inscribirse el cupo permitido por universidad. Si ya estabas inscrito y recargaste tu navegador, ingresa la misma cédula para reconectarte."
                 )
                 btn_registro = st.form_submit_button("✅ Inscribirme y Pasar a Sala de Espera", type="primary", use_container_width=True)
 
@@ -964,21 +1057,16 @@ if rol == "👨‍🎓 Estudiante":
                     elif not (len(cedula_in) == 10 and cedula_in.isdigit()):
                         st.error("⚠️ La cédula debe contener exactamente 10 dígitos numéricos.")
                     else:
-                        with get_conn() as conn:
-                            conn.execute(
-                                """INSERT INTO participantes (juego, cedula, estudiante, universidad)
-                                   VALUES (?, ?, ?, ?)
-                                   ON CONFLICT(juego, cedula) DO UPDATE SET
-                                       estudiante = excluded.estudiante,
-                                       universidad = excluded.universidad""",
-                                (juego, cedula_in, nombre_in, universidad_in)
-                            )
-                        st.session_state["est_nombre"] = nombre_in
-                        st.session_state["est_cedula"] = cedula_in
-                        st.session_state["est_universidad"] = universidad_in
-                        st.session_state["est_registrado"] = True
-                        sincronizar_estado_juego(juego)
-                        st.rerun()
+                        ok, msg = inscribir_participante(juego, cedula_in, nombre_in, universidad_in)
+                        if not ok:
+                            st.error(msg)
+                        else:
+                            st.session_state["est_nombre"] = nombre_in
+                            st.session_state["est_cedula"] = cedula_in
+                            st.session_state["est_universidad"] = universidad_in
+                            st.session_state["est_registrado"] = True
+                            sincronizar_estado_juego(juego)
+                            st.rerun()
 
         else:
             estudiante = st.session_state["est_nombre"]
@@ -1090,10 +1178,16 @@ if rol == "👨‍🎓 Estudiante":
 # ==============================================================================
 else:
     estado_global = sincronizar_estado_juego(juego)
+    cupo_u_hdr = estado_global["cupo_por_uni"]
+    txt_hdr = (
+        "1 estudiante por universidad (4 universidades)"
+        if cupo_u_hdr == 1
+        else f"{cupo_u_hdr} estudiantes por universidad ({estado_global['cupo_inscripcion']} en total)"
+    )
 
     render_encabezado_institucional(
         "📊 Panel de Control del Profesor",
-        f"Gestión en vivo del experimento — Cupo configurado: {estado_global['cupo']} estudiantes"
+        f"Gestión en vivo del experimento — Restricción: {txt_hdr}"
     )
 
     docente_password = st.secrets.get("DOCENTE_PASSWORD", "epn2026")
@@ -1106,16 +1200,16 @@ else:
             cfg_c1, cfg_c2, cfg_c3 = st.columns([1.3, 1.5, 1])
 
             with cfg_c1:
-                nuevo_cupo = st.number_input(
-                    "👥 Número total de estudiantes participantes:",
+                nuevo_cupo_uni = st.number_input(
+                    "🏛️ Estudiantes permitidos por universidad:",
                     min_value=1,
-                    max_value=500,
-                    value=int(estado_global["cupo"]),
+                    max_value=50,
+                    value=int(estado_global["cupo_por_uni"]),
                     step=1,
-                    help="Por defecto 20 estudiantes. Define cuántos alumnos deben inscribirse y jugar cada ronda para avanzar automáticamente."
+                    help="Por defecto: 1 estudiante por cada una de las 4 universidades (EPN, ESPE, USFQ, UCE)."
                 )
-                if int(nuevo_cupo) != int(estado_global["cupo"]):
-                    actualizar_sesion(juego, cupo=int(nuevo_cupo))
+                if int(nuevo_cupo_uni) != int(estado_global["cupo_por_uni"]):
+                    actualizar_sesion(juego, cupo_por_uni=int(nuevo_cupo_uni))
                     sincronizar_estado_juego(juego)
                     st.rerun()
 
@@ -1123,7 +1217,7 @@ else:
                 solo_prof_nuevo = st.toggle(
                     "🎛️ Activar siguiente ronda manualmente (Profesor)",
                     value=estado_global["solo_profesor_avanza"],
-                    help="Activado (recomendado para clase con proyector): tras mostrar resultados en el Paso 5, el profesor decide cuándo activar la siguiente ronda. Desactivado: pasa automáticamente cuando todos pulsan 'Listo'."
+                    help="Activado (recomendado para evento con proyector): tras mostrar resultados en el Paso 5, el profesor decide cuándo activar la siguiente ronda."
                 )
                 if bool(solo_prof_nuevo) != bool(estado_global["solo_profesor_avanza"]):
                     actualizar_sesion(juego, solo_profesor_avanza=solo_prof_nuevo)
@@ -1134,15 +1228,15 @@ else:
                 st.write("")
                 with st.popover("🗑️ Reiniciar Partida", use_container_width=True):
                     st.markdown("##### Reiniciar experimento")
-                    st.caption("Vuelve a la Etapa 1 (Inscripción) manteniendo el cupo configurado.")
+                    st.caption("Vuelve a la Etapa 1 (Inscripción) liberando los cupos de todas las universidades.")
                     if st.button("🧹 Reiniciar partida actual", type="primary", use_container_width=True, key="main_reset_juego"):
-                        reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo=int(nuevo_cupo))
+                        reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=int(nuevo_cupo_uni))
                         st.session_state.pop("ronda_proyectada", None)
                         st.session_state["seguir_ronda_activa"] = True
                         st.rerun()
                     st.divider()
-                    if st.button("⚠️ Restablecer todo de fábrica (Cupo = 20)", use_container_width=True, key="main_reset_todo"):
-                        reiniciar_juego_db(juego, borrar_todo=True, mantener_cupo=DEFAULT_CUPO)
+                    if st.button("⚠️ Restablecer todo (1 estudiante por universidad)", use_container_width=True, key="main_reset_todo"):
+                        reiniciar_juego_db(juego, borrar_todo=True, mantener_cupo_uni=CUPO_POR_UNI_DEFAULT)
                         st.session_state.pop("ronda_proyectada", None)
                         st.session_state["seguir_ronda_activa"] = True
                         st.rerun()
@@ -1153,6 +1247,8 @@ else:
             s = sincronizar_estado_juego(juego)
             ronda_activa = s["ronda_activa"]
             fase = s["fase"]
+            cupo_inscripcion = s["cupo_inscripcion"]
+            cupo_por_uni = s["cupo_por_uni"]
             cupo = s["cupo"]
             num_inscritos = s["num_inscritos"]
             num_respuestas = s["num_respuestas"]
@@ -1195,7 +1291,7 @@ else:
                 }
                 m1, m2, m3, m4 = st.columns([1.4, 1, 1, 1])
                 m1.metric("📡 Etapa actual", etiquetas_fase.get(fase, fase))
-                m2.metric("👥 Inscritos en sala", f"{num_inscritos} / {cupo}")
+                m2.metric("🏛️ Inscritos en sala", f"{num_inscritos} / {cupo_inscripcion}")
                 m3.metric(f"🗳️ Jugadas Ronda {ronda_activa}", f"{num_respuestas} / {cupo}")
                 m4.metric("📍 Ronda proyectada", f"Ronda {ronda_proy} de {MAX_RONDAS}")
 
@@ -1203,13 +1299,14 @@ else:
 
                 # Controles contextuales según la etapa
                 if fase == "inscripcion":
-                    prog_ins = min(1.0, num_inscritos / cupo) if cupo > 0 else 0.0
+                    prog_ins = min(1.0, num_inscritos / cupo_inscripcion) if cupo_inscripcion > 0 else 0.0
                     st.progress(prog_ins)
                     col_a, col_b = st.columns([2, 1])
                     with col_a:
                         st.write(
-                            f"⏳ **Sala de espera activa:** Esperando a completar **{cupo}** estudiantes inscritos "
-                            f"(actualmente **{num_inscritos}**). Al llegar a {cupo}, la Ronda 1 comenzará automáticamente."
+                            f"⏳ **Sala de espera activa:** Esperando a que se inscriba **{cupo_por_uni}** representante "
+                            f"por cada una de las **{len(UNIVERSIDADES)}** universidades (**{num_inscritos} de {cupo_inscripcion}** inscritos). "
+                            "Al completarse las 4 universidades, la Ronda 1 comenzará automáticamente."
                         )
                     with col_b:
                         txt_ini = (
@@ -1218,21 +1315,39 @@ else:
                             else "▶️ Iniciar Ronda 1 manualmente"
                         )
                         if st.button(txt_ini, type="primary", use_container_width=True):
-                            nuevo_c = num_inscritos if num_inscritos > 0 else cupo
-                            actualizar_sesion(juego, ronda_activa=1, fase="jugando", cupo=nuevo_c)
+                            actualizar_sesion(juego, ronda_activa=1, fase="jugando")
                             st.session_state["seguir_ronda_activa"] = True
                             st.session_state["ronda_proyectada"] = 1
                             st.rerun()
 
-                    with st.expander(f"📋 Ver lista de estudiantes inscritos en sala de espera ({num_inscritos})", expanded=num_inscritos > 0):
-                        if df_inscritos.empty:
-                            st.caption("Aún ningún estudiante ha completado el formulario de inscripción.")
-                        else:
-                            st.dataframe(
-                                df_inscritos.rename(columns={"estudiante": "Nombre y Apellido", "cedula": "Cédula", "universidad": "Universidad"}),
-                                use_container_width=True,
-                                hide_index=True
-                            )
+                    # Resumen visual por universidad + opción de liberar cupo si alguien se inscribió por error
+                    u_stat_cols = st.columns(len(UNIVERSIDADES))
+                    for idx_u, u_nom in enumerate(UNIVERSIDADES):
+                        df_u = df_inscritos[df_inscritos["universidad"] == u_nom]
+                        cnt_u = len(df_u)
+                        with u_stat_cols[idx_u]:
+                            with st.container(border=True):
+                                st.caption(u_nom)
+                                if cnt_u >= cupo_por_uni:
+                                    nombres_u = ", ".join(df_u["estudiante"].tolist())
+                                    st.markdown(f"✅ **{nombres_u}**")
+                                elif cnt_u > 0:
+                                    nombres_u = ", ".join(df_u["estudiante"].tolist())
+                                    st.markdown(f"🟡 **{nombres_u}** ({cnt_u}/{cupo_por_uni})")
+                                else:
+                                    st.markdown(f"⏳ *Esperando ({cnt_u}/{cupo_por_uni})*")
+
+                    if not df_inscritos.empty:
+                        with st.expander(f"📋 Gestionar participantes inscritos ({num_inscritos})", expanded=False):
+                            for _, row_p in df_inscritos.iterrows():
+                                cp1, cp2 = st.columns([4, 1])
+                                cp1.write(f"🏛️ **{row_p['universidad']}** — 👤 {row_p['estudiante']} (`{row_p['cedula']}`)")
+                                if cp2.button("❌ Liberar cupo", key=f"del_part_{row_p['cedula']}", use_container_width=True):
+                                    with get_conn() as conn:
+                                        conn.execute("DELETE FROM participantes WHERE juego = ? AND cedula = ?", (juego, row_p["cedula"]))
+                                        conn.execute("DELETE FROM respuestas WHERE juego = ? AND cedula = ?", (juego, row_p["cedula"]))
+                                        conn.execute("DELETE FROM listos_ronda WHERE juego = ? AND cedula = ?", (juego, row_p["cedula"]))
+                                    st.rerun()
 
                 elif fase == "jugando":
                     prog_jug = min(1.0, num_respuestas / cupo) if cupo > 0 else 0.0
