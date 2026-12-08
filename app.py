@@ -387,9 +387,9 @@ LOGOS_INSTITUCIONALES = [
 ]
 
 @st.cache_data
-def cargar_logos_b64():
+def cargar_logos_b64(logos_cfg):
     resultado = []
-    for archivo, alt in LOGOS_INSTITUCIONALES:
+    for archivo, alt in logos_cfg:
         if os.path.exists(archivo):
             with open(archivo, "rb") as f:
                 b64 = base64.b64encode(f.read()).decode("utf-8")
@@ -397,7 +397,7 @@ def cargar_logos_b64():
     return resultado
 
 def render_encabezado_institucional(titulo, subtitulo):
-    logos = cargar_logos_b64()
+    logos = cargar_logos_b64(tuple(LOGOS_INSTITUCIONALES))
     logos_items = "".join([
         f'<div class="logo-item"><img src="data:image/png;base64,{b64}" alt="{alt}" title="{alt}"></div>'
         for b64, alt in logos
@@ -938,7 +938,7 @@ def mostrar_resumen_final_estudiante(juego, cedula, estudiante):
 # ==============================================================================
 # BARRA LATERAL: CONFIGURACIÓN Y NAVEGACIÓN
 # ==============================================================================
-logos_sb = cargar_logos_b64()
+logos_sb = cargar_logos_b64(tuple(LOGOS_INSTITUCIONALES))
 if logos_sb:
     imgs_sb = "".join([
         f'<img src="data:image/png;base64,{b64}" alt="{alt}" title="{alt}">'
