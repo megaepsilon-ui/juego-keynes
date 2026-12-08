@@ -380,10 +380,10 @@ UNIVERSIDADES = [
 DEFAULT_APP_URL = st.secrets.get("APP_URL", "https://juego-keynes-epn.streamlit.app/")
 
 LOGOS_INSTITUCIONALES = [
-    ("logo_semana_economia.png", "Semana de la Economía"),
-    ("logo_dec.png", "Departamento de Economía Cuantitativa - DeC"),
-    ("logo_facultad_ciencias.png", "Facultad de Ciencias - EPN"),
     ("logo_epn.png", "Escuela Politécnica Nacional"),
+    ("logo_facultad_ciencias.png", "Facultad de Ciencias - EPN"),
+    ("logo_dec.png", "Departamento de Economía Cuantitativa - DeC"),
+    ("logo_semana_economia.png", "Semana de la Economía"),
 ]
 
 @st.cache_data
@@ -408,9 +408,9 @@ def render_encabezado_institucional(titulo, subtitulo):
         {barra_logos}
         <div class="dec-hero-banner">
             <div>
-                <div class="dec-hero-badge">Semana de la Economía · DeC · Facultad de Ciencias · EPN</div>
+                <div class="dec-hero-badge">EPN · Facultad de Ciencias · DeC · Semana de la Economía</div>
                 <div class="dec-hero-title">{titulo}</div>
-                <p class="dec-hero-sub">{subtitulo}</p>
+                <div class="dec-hero-sub">{subtitulo}</div>
             </div>
         </div>
     </div>
