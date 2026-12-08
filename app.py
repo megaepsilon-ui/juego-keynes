@@ -7,6 +7,7 @@ import urllib.parse
 import random
 import os
 import base64
+import time
 from contextlib import contextmanager
 
 st.set_page_config(
@@ -369,7 +370,8 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-MAX_RONDAS = 5
+DEFAULT_MAX_RONDAS = 5
+DEFAULT_TIEMPO_REFLEXION = 60
 CUPO_POR_UNI_DEFAULT = 1
 UNIVERSIDADES = [
     "Escuela Politécnica Nacional",
@@ -507,7 +509,10 @@ def init_db():
                 fase TEXT DEFAULT 'inscripcion',
                 cupo_por_uni INTEGER DEFAULT 1,
                 solo_profesor_avanza INTEGER DEFAULT 0,
-                auto_avanza_migrated INTEGER DEFAULT 1
+                auto_avanza_migrated INTEGER DEFAULT 1,
+                max_rondas INTEGER DEFAULT 5,
+                tiempo_reflexion INTEGER DEFAULT 60,
+                ronda_inicio_ts REAL DEFAULT 0
             )
         """)
         # Migraciones seguras si la base de datos proviene de una versión previa
@@ -527,6 +532,12 @@ def init_db():
         if "auto_avanza_migrated" not in cols_est:
             conn.execute("ALTER TABLE estado_sesion ADD COLUMN auto_avanza_migrated INTEGER DEFAULT 0")
             conn.execute("UPDATE estado_sesion SET solo_profesor_avanza = 0, auto_avanza_migrated = 1")
+        if "max_rondas" not in cols_est:
+            conn.execute(f"ALTER TABLE estado_sesion ADD COLUMN max_rondas INTEGER DEFAULT {DEFAULT_MAX_RONDAS}")
+        if "tiempo_reflexion" not in cols_est:
+            conn.execute(f"ALTER TABLE estado_sesion ADD COLUMN tiempo_reflexion INTEGER DEFAULT {DEFAULT_TIEMPO_REFLEXION}")
+        if "ronda_inicio_ts" not in cols_est:
+            conn.execute("ALTER TABLE estado_sesion ADD COLUMN ronda_inicio_ts REAL DEFAULT 0")
 
 init_db()
 
@@ -586,21 +597,31 @@ def sincronizar_estado_juego(juego):
     """
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT ronda_activa, fase, cupo_por_uni, solo_profesor_avanza FROM estado_sesion WHERE juego = ?",
+            """SELECT ronda_activa, fase, cupo_por_uni, solo_profesor_avanza,
+                      max_rondas, tiempo_reflexion, ronda_inicio_ts
+               FROM estado_sesion WHERE juego = ?""",
             (juego,)
         ).fetchone()
         if not row:
             conn.execute(
-                """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza, auto_avanza_migrated)
-                   VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1)""",
-                (juego, CUPO_POR_UNI_DEFAULT)
+                """INSERT INTO estado_sesion (
+                       juego, ronda_activa, estado, fase, cupo_por_uni,
+                       solo_profesor_avanza, auto_avanza_migrated,
+                       max_rondas, tiempo_reflexion, ronda_inicio_ts
+                   )
+                   VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1, ?, ?, 0)""",
+                (juego, CUPO_POR_UNI_DEFAULT, DEFAULT_MAX_RONDAS, DEFAULT_TIEMPO_REFLEXION)
             )
             ronda_activa, fase, cupo_por_uni, solo_prof = 1, "inscripcion", CUPO_POR_UNI_DEFAULT, 0
+            max_rondas, tiempo_reflexion, ronda_inicio_ts = DEFAULT_MAX_RONDAS, DEFAULT_TIEMPO_REFLEXION, 0.0
         else:
             ronda_activa = int(row[0] or 1)
             fase = str(row[1] or "inscripcion")
             cupo_por_uni = max(1, int(row[2] or CUPO_POR_UNI_DEFAULT))
             solo_prof = int(row[3]) if row[3] is not None else 0
+            max_rondas = max(1, int(row[4] or DEFAULT_MAX_RONDAS))
+            tiempo_reflexion = max(0, int(row[5]) if row[5] is not None else DEFAULT_TIEMPO_REFLEXION)
+            ronda_inicio_ts = float(row[6] or 0.0)
 
         rows_uni = conn.execute(
             "SELECT universidad, COUNT(*) FROM participantes WHERE juego = ? GROUP BY universidad",
@@ -618,9 +639,10 @@ def sincronizar_estado_juego(juego):
         if fase == "inscripcion" and todas_unis_completas:
             fase = "jugando"
             ronda_activa = 1
+            ronda_inicio_ts = time.time()
             conn.execute(
-                "UPDATE estado_sesion SET fase = 'jugando', ronda_activa = 1, estado = 'abierta' WHERE juego = ?",
-                (juego,)
+                "UPDATE estado_sesion SET fase = 'jugando', ronda_activa = 1, estado = 'abierta', ronda_inicio_ts = ? WHERE juego = ?",
+                (ronda_inicio_ts, juego)
             )
 
         # Una vez iniciado el juego, se espera a todos los participantes inscritos (p.ej. los 4 representantes,
@@ -645,14 +667,15 @@ def sincronizar_estado_juego(juego):
             (juego, ronda_activa)
         ).fetchone()[0]
 
-        # Transición opcional Etapa 5 -> Etapa 6 -> Etapa 3 (si el modo automático está habilitado)
+        # Transición Etapa 5 -> Etapa 6 -> Etapa 3 (automática cuando todos marcan listo)
         if fase == "resultados" and not solo_prof and num_inscritos > 0 and num_listos >= meta_participantes:
-            if ronda_activa < MAX_RONDAS:
+            if ronda_activa < max_rondas:
                 ronda_activa += 1
                 fase = "jugando"
+                ronda_inicio_ts = time.time()
                 conn.execute(
-                    "UPDATE estado_sesion SET ronda_activa = ?, fase = 'jugando', estado = 'abierta' WHERE juego = ?",
-                    (ronda_activa, juego)
+                    "UPDATE estado_sesion SET ronda_activa = ?, fase = 'jugando', estado = 'abierta', ronda_inicio_ts = ? WHERE juego = ?",
+                    (ronda_activa, ronda_inicio_ts, juego)
                 )
                 num_respuestas = conn.execute(
                     "SELECT COUNT(*) FROM respuestas WHERE juego = ? AND ronda = ?",
@@ -666,6 +689,15 @@ def sincronizar_estado_juego(juego):
                     (juego,)
                 )
 
+        if fase == "jugando" and ronda_inicio_ts <= 0:
+            ronda_inicio_ts = time.time()
+            conn.execute("UPDATE estado_sesion SET ronda_inicio_ts = ? WHERE juego = ?", (ronda_inicio_ts, juego))
+
+        reflexion_restante = 0
+        if fase == "jugando" and tiempo_reflexion > 0 and ronda_inicio_ts > 0:
+            transcurrido = time.time() - ronda_inicio_ts
+            reflexion_restante = max(0, int((tiempo_reflexion - transcurrido) + 0.999))
+
     return {
         "ronda_activa": ronda_activa,
         "fase": fase,
@@ -674,30 +706,46 @@ def sincronizar_estado_juego(juego):
         "cupo": meta_participantes,
         "inscritos_por_uni": mapa_uni,
         "solo_profesor_avanza": bool(solo_prof),
+        "max_rondas": max_rondas,
+        "tiempo_reflexion": tiempo_reflexion,
+        "ronda_inicio_ts": ronda_inicio_ts,
+        "reflexion_restante": reflexion_restante,
         "num_inscritos": num_inscritos,
         "num_respuestas": num_respuestas,
         "num_listos": num_listos,
     }
 
-def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, solo_profesor_avanza=None):
+def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, solo_profesor_avanza=None, max_rondas=None, tiempo_reflexion=None, ronda_inicio_ts=None):
     with get_conn() as conn:
         conn.execute(
-            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza, auto_avanza_migrated)
-               VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1)
+            """INSERT INTO estado_sesion (
+                   juego, ronda_activa, estado, fase, cupo_por_uni,
+                   solo_profesor_avanza, auto_avanza_migrated,
+                   max_rondas, tiempo_reflexion, ronda_inicio_ts
+               )
+               VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1, ?, ?, 0)
                ON CONFLICT(juego) DO NOTHING""",
-            (juego, CUPO_POR_UNI_DEFAULT)
+            (juego, CUPO_POR_UNI_DEFAULT, DEFAULT_MAX_RONDAS, DEFAULT_TIEMPO_REFLEXION)
         )
         if ronda_activa is not None:
             conn.execute("UPDATE estado_sesion SET ronda_activa = ? WHERE juego = ?", (int(ronda_activa), juego))
         if fase is not None:
             est_txt = "abierta" if fase == "jugando" else "cerrada"
             conn.execute("UPDATE estado_sesion SET fase = ?, estado = ? WHERE juego = ?", (fase, est_txt, juego))
+            if fase == "jugando" and ronda_inicio_ts is None:
+                conn.execute("UPDATE estado_sesion SET ronda_inicio_ts = ? WHERE juego = ?", (time.time(), juego))
         if cupo_por_uni is not None:
             conn.execute("UPDATE estado_sesion SET cupo_por_uni = ? WHERE juego = ?", (max(1, int(cupo_por_uni)), juego))
         if solo_profesor_avanza is not None:
             conn.execute("UPDATE estado_sesion SET solo_profesor_avanza = ? WHERE juego = ?", (1 if solo_profesor_avanza else 0, juego))
+        if max_rondas is not None:
+            conn.execute("UPDATE estado_sesion SET max_rondas = ? WHERE juego = ?", (max(1, int(max_rondas)), juego))
+        if tiempo_reflexion is not None:
+            conn.execute("UPDATE estado_sesion SET tiempo_reflexion = ? WHERE juego = ?", (max(0, int(tiempo_reflexion)), juego))
+        if ronda_inicio_ts is not None:
+            conn.execute("UPDATE estado_sesion SET ronda_inicio_ts = ? WHERE juego = ?", (float(ronda_inicio_ts), juego))
 
-def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_DEFAULT):
+def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_DEFAULT, mantener_max_rondas=DEFAULT_MAX_RONDAS, mantener_tiempo_reflexion=DEFAULT_TIEMPO_REFLEXION):
     with get_conn() as conn:
         if borrar_todo:
             conn.execute("DELETE FROM participantes")
@@ -709,15 +757,22 @@ def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_
             conn.execute("DELETE FROM respuestas WHERE juego = ?", (juego,))
             conn.execute("DELETE FROM listos_ronda WHERE juego = ?", (juego,))
         conn.execute(
-            """INSERT INTO estado_sesion (juego, ronda_activa, estado, fase, cupo_por_uni, solo_profesor_avanza, auto_avanza_migrated)
-               VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1)
+            """INSERT INTO estado_sesion (
+                   juego, ronda_activa, estado, fase, cupo_por_uni,
+                   solo_profesor_avanza, auto_avanza_migrated,
+                   max_rondas, tiempo_reflexion, ronda_inicio_ts
+               )
+               VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1, ?, ?, 0)
                ON CONFLICT(juego) DO UPDATE SET
                    ronda_activa = 1,
                    estado = 'abierta',
                    fase = 'inscripcion',
                    cupo_por_uni = excluded.cupo_por_uni,
-                   solo_profesor_avanza = 0""",
-            (juego, max(1, int(mantener_cupo_uni)))
+                   solo_profesor_avanza = 0,
+                   max_rondas = excluded.max_rondas,
+                   tiempo_reflexion = excluded.tiempo_reflexion,
+                   ronda_inicio_ts = 0""",
+            (juego, max(1, int(mantener_cupo_uni)), max(1, int(mantener_max_rondas)), max(0, int(mantener_tiempo_reflexion)))
         )
 
 # ==============================================================================
@@ -759,12 +814,32 @@ def render_sala_espera_inscripcion(juego, estudiante):
 
         st.caption("🟢 Conectado en tiempo real — Esta pantalla se actualiza automáticamente cada 2 segundos.")
 
-@st.fragment(run_every=2)
-def render_monitor_fase_durante_seleccion(juego, ronda_esperada):
-    """Vigila cambios de fase/ronda cada 2s sin recargar ni interrumpir el formulario numérico del alumno."""
+@st.fragment(run_every=1)
+def render_monitor_fase_durante_seleccion(juego, ronda_esperada, estaba_bloqueado):
+    """Vigila cambios de fase/ronda y el temporizador de reflexión cada 1s sin interrumpir el input numérico."""
     s = sincronizar_estado_juego(juego)
     if s["fase"] != "jugando" or s["ronda_activa"] != ronda_esperada:
         st.rerun()
+
+    restante = s["reflexion_restante"]
+    total_ref = s["tiempo_reflexion"]
+
+    if estaba_bloqueado and restante <= 0:
+        st.rerun()
+
+    if restante > 0 and total_ref > 0:
+        mins, segs = divmod(restante, 60)
+        prog_ref = min(1.0, max(0.0, (total_ref - restante) / total_ref))
+        with st.container(border=True):
+            st.markdown(f"#### ⏱️ Tiempo de reflexión: **{mins:02d}:{segs:02d}**")
+            st.progress(prog_ref)
+            st.caption(
+                "💭 Analiza la meta anterior y conversa con tu equipo antes de confirmar tu número. "
+                "El botón de envío se habilitará automáticamente al terminar el minuto."
+            )
+    else:
+        st.success("✅ **Tiempo de reflexión completado.** Ya puedes confirmar y enviar tu número.")
+
     st.caption(
         f"👥 Avance de la clase en Ronda {ronda_esperada}: **{s['num_respuestas']} de {s['cupo']}** jugadas enviadas "
         f"🟢 *(en vivo)*"
@@ -829,7 +904,7 @@ def render_resultados_ronda_estudiante(juego, ronda_res, cedula, estudiante):
             es_ganador = True
 
     with st.container(border=True):
-        st.markdown(f"### 📊 Resultados Oficiales — Ronda {ronda_res} de {MAX_RONDAS}")
+        st.markdown(f"### 📊 Resultados Oficiales — Ronda {ronda_res} de {s['max_rondas']}")
         c1, c2, c3 = st.columns(3)
         c1.metric("Tu número", f"{mi_decision:.1f}" if participo else "Sin jugada")
         c2.metric("Promedio de la clase", f"{promedio_clase:.2f}")
@@ -860,7 +935,7 @@ def render_resultados_ronda_estudiante(juego, ronda_res, cedula, estudiante):
             st.warning("Te incorporaste después del cierre de esta ronda. Podrás participar en la siguiente.")
 
     # --- ETAPA 6: ACTIVACIÓN DE LA SIGUIENTE RONDA ---
-    if ronda_res < MAX_RONDAS:
+    if ronda_res < s["max_rondas"]:
         st.divider()
         with st.container(border=True):
             st.markdown(f"#### ⏭️ Etapa 6: Paso a la Ronda {ronda_res + 1}")
@@ -900,14 +975,14 @@ def render_resultados_ronda_estudiante(juego, ronda_res, cedula, estudiante):
                     )
     else:
         st.divider()
-        mostrar_resumen_final_estudiante(juego, cedula, estudiante)
+        mostrar_resumen_final_estudiante(juego, cedula, estudiante, s["max_rondas"])
 
-def mostrar_resumen_final_estudiante(juego, cedula, estudiante):
+def mostrar_resumen_final_estudiante(juego, cedula, estudiante, max_rondas=DEFAULT_MAX_RONDAS):
     if not st.session_state.get("globos_final_mostrados", False):
         st.balloons()
         st.session_state["globos_final_mostrados"] = True
 
-    st.success(f"🎉 **¡Felicitaciones, {estudiante}! Se han completado las {MAX_RONDAS} rondas del experimento.**")
+    st.success(f"🎉 **¡Felicitaciones, {estudiante}! Se han completado las {max_rondas} rondas del experimento.**")
     with get_conn() as conn:
         df_todas = pd.read_sql_query(
             "SELECT ronda, cedula, decision FROM respuestas WHERE juego = ? ORDER BY ronda ASC",
@@ -915,7 +990,7 @@ def mostrar_resumen_final_estudiante(juego, cedula, estudiante):
         )
     if not df_todas.empty:
         filas = []
-        for r in range(1, MAX_RONDAS + 1):
+        for r in range(1, max_rondas + 1):
             df_r = df_todas[df_todas["ronda"] == r]
             if df_r.empty:
                 continue
@@ -931,7 +1006,7 @@ def mostrar_resumen_final_estudiante(juego, cedula, estudiante):
                 "Tu Distancia": f"{abs(mi_val - meta):.2f}" if mi_val is not None else "—"
             })
         if filas:
-            st.subheader("📋 Historial completo de tus 5 rondas:")
+            st.subheader(f"📋 Historial completo de tus {max_rondas} rondas:")
             st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
     st.info("👀 Observa el proyector para el análisis final de convergencia hacia el Equilibrio de Nash.")
 
@@ -964,9 +1039,11 @@ st.sidebar.caption(f"[{st.session_state['app_url']}]({st.session_state['app_url'
 # VISTA DEL ESTUDIANTE
 # ==============================================================================
 if rol == "👨‍🎓 Estudiante":
+    estado_est_hdr = sincronizar_estado_juego(juego)
+    max_rondas_actual = estado_est_hdr["max_rondas"]
     render_encabezado_institucional(
         "🎯 Concurso de Belleza de Keynes",
-        f"Experimento interactivo de Teoría de Juegos (2/3 del promedio) — {MAX_RONDAS} rondas sincronizadas"
+        f"Experimento interactivo de Teoría de Juegos (2/3 del promedio) — {max_rondas_actual} rondas sincronizadas"
     )
 
     tab_jugar, tab_guia = st.tabs([
@@ -992,7 +1069,7 @@ if rol == "👨‍🎓 Estudiante":
         3. **Elección de número:** Escoge estratégicamente tu valor entre `0.0` y `100.0`.
         4. **Espera de jugadas:** Aguarda hasta que todos los participantes hayan enviado su decisión.
         5. **Resultados de la ronda:** Analiza el promedio, la meta ganadora ($2/3$) y tu desempeño.
-        6. **Siguiente ronda:** Se activa la nueva ronda hasta completar las 5 rondas.
+        6. **Siguiente ronda:** Se activa la nueva ronda hasta completar las {max_rondas_actual} rondas.
 
         ---
         ### 📜 Origen histórico: John Maynard Keynes (1936)
@@ -1111,8 +1188,10 @@ if rol == "👨‍🎓 Estudiante":
                 # ETAPA 3: Escoger su número para la ronda activa
                 else:
                     render_stepper(3)
-                    st.markdown(f"### 3️⃣ Ronda **{ronda_activa}** de **{MAX_RONDAS}** — Escoge tu número")
-                    render_monitor_fase_durante_seleccion(juego, ronda_activa)
+                    max_rondas_est = estado_actual["max_rondas"]
+                    bloqueado_reflexion = estado_actual["reflexion_restante"] > 0
+                    st.markdown(f"### 3️⃣ Ronda **{ronda_activa}** de **{max_rondas_est}** — Escoge tu número")
+                    render_monitor_fase_durante_seleccion(juego, ronda_activa, bloqueado_reflexion)
 
                     if ronda_activa > 1:
                         r_ant = ronda_activa - 1
@@ -1144,29 +1223,42 @@ if rol == "👨‍🎓 Estudiante":
                             max_value=100.0,
                             value=float(st.session_state[key_def]),
                             step=0.1,
-                            help="Ingresa un número entre 0 y 100."
+                            key=f"input_num_ronda_{ronda_activa}",
+                            help="Puedes ir ajustando tu número mientras corre el tiempo de reflexión."
                         )
                         st.divider()
                         texto_boton = (
-                            f"🚀 Enviar mi número de Ronda {ronda_activa}"
-                            if ronda_activa < MAX_RONDAS
-                            else "🏁 Enviar mi número de Ronda 5 (Final)"
+                            "⏳ Esperando tiempo de reflexión..."
+                            if bloqueado_reflexion
+                            else (
+                                f"🚀 Enviar mi número de Ronda {ronda_activa}"
+                                if ronda_activa < max_rondas_est
+                                else f"🏁 Enviar mi número de Ronda {max_rondas_est} (Final)"
+                            )
                         )
-                        enviado = st.form_submit_button(texto_boton, type="primary", use_container_width=True)
+                        enviado = st.form_submit_button(
+                            texto_boton,
+                            type="primary",
+                            use_container_width=True,
+                            disabled=bloqueado_reflexion
+                        )
 
                         if enviado:
                             verif = sincronizar_estado_juego(juego)
                             if verif["fase"] != "jugando" or verif["ronda_activa"] != ronda_activa:
                                 st.rerun()
-                            with get_conn() as conn:
-                                conn.execute(
-                                    """INSERT INTO respuestas (juego, ronda, estudiante, cedula, universidad, decision)
-                                       VALUES (?, ?, ?, ?, ?, ?)
-                                       ON CONFLICT(juego, ronda, cedula) DO NOTHING""",
-                                    (juego, ronda_activa, estudiante, cedula, universidad, float(decision))
-                                )
-                            sincronizar_estado_juego(juego)
-                            st.rerun()
+                            if verif["reflexion_restante"] > 0:
+                                st.warning(f"⏳ Aún quedan {verif['reflexion_restante']} segundos de reflexión.")
+                            else:
+                                with get_conn() as conn:
+                                    conn.execute(
+                                        """INSERT INTO respuestas (juego, ronda, estudiante, cedula, universidad, decision)
+                                           VALUES (?, ?, ?, ?, ?, ?)
+                                           ON CONFLICT(juego, ronda, cedula) DO NOTHING""",
+                                        (juego, ronda_activa, estudiante, cedula, universidad, float(decision))
+                                    )
+                                sincronizar_estado_juego(juego)
+                                st.rerun()
 
             # ------------------ ETAPAS 5 Y 6: RESULTADOS Y PASO A SIGUIENTE RONDA ------------------
             elif fase == "resultados":
@@ -1176,7 +1268,7 @@ if rol == "👨‍🎓 Estudiante":
             # ------------------ JUEGO COMPLETADO ------------------
             else:
                 render_stepper(6)
-                mostrar_resumen_final_estudiante(juego, cedula, estudiante)
+                mostrar_resumen_final_estudiante(juego, cedula, estudiante, estado_actual["max_rondas"])
 
 # ==============================================================================
 # VISTA DEL PROFESOR (PROYECTOR Y CONTROL DE SESIÓN)
@@ -1202,11 +1294,11 @@ else:
         # --- BARRA DE CONFIGURACIÓN DEL PROFESOR (FUERA DEL FRAGMENTO DE 2s PARA EDICIÓN FLUIDA) ---
         with st.container(border=True):
             st.markdown("#### ⚙️ Configuración de la Sesión")
-            cfg_c1, cfg_c2, cfg_c3 = st.columns([1.3, 1.5, 1])
+            cfg_c1, cfg_c2, cfg_c3, cfg_c4 = st.columns([1.1, 1.0, 1.0, 1.3])
 
             with cfg_c1:
                 nuevo_cupo_uni = st.number_input(
-                    "🏛️ Estudiantes permitidos por universidad:",
+                    "🏛️ Alumnos por universidad:",
                     min_value=1,
                     max_value=50,
                     value=int(estado_global["cupo_por_uni"]),
@@ -1219,29 +1311,67 @@ else:
                     st.rerun()
 
             with cfg_c2:
+                nuevas_max_rondas = st.number_input(
+                    "🔄 Número de rondas:",
+                    min_value=1,
+                    max_value=30,
+                    value=int(estado_global["max_rondas"]),
+                    step=1,
+                    help="Total de rondas de la partida (por defecto 5). Puedes aumentarlo para extender la duración del juego."
+                )
+                if int(nuevas_max_rondas) != int(estado_global["max_rondas"]):
+                    actualizar_sesion(juego, max_rondas=int(nuevas_max_rondas))
+                    sincronizar_estado_juego(juego)
+                    st.rerun()
+
+            with cfg_c3:
+                nuevo_tiempo_ref = st.number_input(
+                    "⏱️ Reflexión / ronda (seg):",
+                    min_value=0,
+                    max_value=300,
+                    value=int(estado_global["tiempo_reflexion"]),
+                    step=15,
+                    help="Tiempo mínimo antes de habilitar el envío en cada ronda (por defecto 60 segundos = 1 minuto)."
+                )
+                if int(nuevo_tiempo_ref) != int(estado_global["tiempo_reflexion"]):
+                    actualizar_sesion(juego, tiempo_reflexion=int(nuevo_tiempo_ref))
+                    sincronizar_estado_juego(juego)
+                    st.rerun()
+
+            with cfg_c4:
                 solo_prof_nuevo = st.toggle(
                     "🎛️ Pausar entre rondas (esperar al profesor)",
                     value=estado_global["solo_profesor_avanza"],
-                    help="Desactivado (por defecto): la siguiente ronda se activa automáticamente apenas todos los estudiantes marcan que están listos. Actívalo solo si deseas pausar entre rondas para debatir."
+                    help="Desactivado (por defecto): la siguiente ronda inicia sola apenas todos marcan que están listos."
                 )
                 if bool(solo_prof_nuevo) != bool(estado_global["solo_profesor_avanza"]):
                     actualizar_sesion(juego, solo_profesor_avanza=solo_prof_nuevo)
                     sincronizar_estado_juego(juego)
                     st.rerun()
 
-            with cfg_c3:
-                st.write("")
                 with st.popover("🗑️ Reiniciar Partida", use_container_width=True):
                     st.markdown("##### Reiniciar experimento")
-                    st.caption("Vuelve a la Etapa 1 (Inscripción) liberando los cupos de todas las universidades.")
+                    st.caption("Vuelve a la Etapa 1 (Inscripción) manteniendo las rondas y tiempo configurados.")
                     if st.button("🧹 Reiniciar partida actual", type="primary", use_container_width=True, key="main_reset_juego"):
-                        reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=int(nuevo_cupo_uni))
+                        reiniciar_juego_db(
+                            juego,
+                            borrar_todo=False,
+                            mantener_cupo_uni=int(nuevo_cupo_uni),
+                            mantener_max_rondas=int(nuevas_max_rondas),
+                            mantener_tiempo_reflexion=int(nuevo_tiempo_ref)
+                        )
                         st.session_state.pop("ronda_proyectada", None)
                         st.session_state["seguir_ronda_activa"] = True
                         st.rerun()
                     st.divider()
-                    if st.button("⚠️ Restablecer todo (1 estudiante por universidad)", use_container_width=True, key="main_reset_todo"):
-                        reiniciar_juego_db(juego, borrar_todo=True, mantener_cupo_uni=CUPO_POR_UNI_DEFAULT)
+                    if st.button("⚠️ Restablecer todo de fábrica", use_container_width=True, key="main_reset_todo"):
+                        reiniciar_juego_db(
+                            juego,
+                            borrar_todo=True,
+                            mantener_cupo_uni=CUPO_POR_UNI_DEFAULT,
+                            mantener_max_rondas=DEFAULT_MAX_RONDAS,
+                            mantener_tiempo_reflexion=DEFAULT_TIEMPO_REFLEXION
+                        )
                         st.session_state.pop("ronda_proyectada", None)
                         st.session_state["seguir_ronda_activa"] = True
                         st.rerun()
@@ -1251,6 +1381,7 @@ else:
         def render_panel_profesor_en_vivo(juego):
             s = sincronizar_estado_juego(juego)
             ronda_activa = s["ronda_activa"]
+            max_rondas = s["max_rondas"]
             fase = s["fase"]
             cupo_inscripcion = s["cupo_inscripcion"]
             cupo_por_uni = s["cupo_por_uni"]
@@ -1258,10 +1389,12 @@ else:
             num_inscritos = s["num_inscritos"]
             num_respuestas = s["num_respuestas"]
             num_listos = s["num_listos"]
+            restante_ref = s["reflexion_restante"]
 
             if st.session_state.get("seguir_ronda_activa", True) or "ronda_proyectada" not in st.session_state:
                 st.session_state["ronda_proyectada"] = ronda_activa
-            ronda_proy = st.session_state["ronda_proyectada"]
+            ronda_proy = min(st.session_state["ronda_proyectada"], max_rondas)
+            st.session_state["ronda_proyectada"] = ronda_proy
 
             # Indicador visual de etapa actual
             mapa_paso = {"inscripcion": 2 if num_inscritos > 0 else 1, "jugando": 4 if num_respuestas > 0 else 3, "resultados": 5, "finalizado": 6}
@@ -1292,13 +1425,13 @@ else:
                     "inscripcion": "1º-2º INSCRIPCIÓN Y SALA DE ESPERA",
                     "jugando": f"3º-4º RONDA {ronda_activa} EN JUEGO",
                     "resultados": f"5º RESULTADOS RONDA {ronda_activa}",
-                    "finalizado": "🏁 JUEGO FINALIZADO (5 RONDAS)"
+                    "finalizado": f"🏁 JUEGO FINALIZADO ({max_rondas} RONDAS)"
                 }
                 m1, m2, m3, m4 = st.columns([1.4, 1, 1, 1])
                 m1.metric("📡 Etapa actual", etiquetas_fase.get(fase, fase))
                 m2.metric("🏛️ Inscritos en sala", f"{num_inscritos} / {cupo_inscripcion}")
                 m3.metric(f"🗳️ Jugadas Ronda {ronda_activa}", f"{num_respuestas} / {cupo}")
-                m4.metric("📍 Ronda proyectada", f"Ronda {ronda_proy} de {MAX_RONDAS}")
+                m4.metric("📍 Ronda proyectada", f"Ronda {ronda_proy} de {max_rondas}")
 
                 st.divider()
 
@@ -1359,11 +1492,22 @@ else:
                     st.progress(prog_jug)
                     col_a, col_b = st.columns([2, 1])
                     with col_a:
-                        st.write(
-                            f"🎯 **Ronda {ronda_activa} abierta:** Los estudiantes están eligiendo su número (**{num_respuestas} de {cupo}** recibidos). "
-                            f"Al completarse las {cupo} jugadas, los resultados se mostrarán automáticamente."
-                        )
+                        if restante_ref > 0:
+                            mins_r, segs_r = divmod(restante_ref, 60)
+                            st.info(
+                                f"⏱️ **Tiempo de reflexión en curso: {mins_r:02d}:{segs_r:02d}** "
+                                f"— Los estudiantes están analizando su estrategia. El botón de envío se habilitará en sus celulares al llegar a 00:00."
+                            )
+                        else:
+                            st.write(
+                                f"🎯 **Ronda {ronda_activa} abierta:** Los estudiantes están eligiendo su número (**{num_respuestas} de {cupo}** recibidos). "
+                                f"Al completarse las {cupo} jugadas, los resultados se mostrarán automáticamente."
+                            )
                     with col_b:
+                        if restante_ref > 0:
+                            if st.button("⏭️ Saltar espera de reflexión", type="secondary", use_container_width=True):
+                                actualizar_sesion(juego, ronda_inicio_ts=time.time() - s["tiempo_reflexion"] - 1)
+                                st.rerun()
                         if st.button(f"🔓 Cerrar y Mostrar Resultados Ronda {ronda_activa}", type="primary", use_container_width=True):
                             actualizar_sesion(juego, fase="resultados")
                             st.session_state["seguir_ronda_activa"] = True
@@ -1389,15 +1533,15 @@ else:
                 elif fase == "resultados":
                     col_a, col_b, col_c = st.columns([2, 1.2, 0.8])
                     with col_a:
-                        if ronda_activa < MAX_RONDAS:
+                        if ronda_activa < max_rondas:
                             st.write(
                                 f"✅ **Resultados de Ronda {ronda_activa} visibles en celulares y proyector.** "
                                 f"Estudiantes marcados como listos: **{num_listos} / {cupo}**."
                             )
                         else:
-                            st.success(f"🏁 **Ronda {MAX_RONDAS} completada.** Resultados finales en pantalla.")
+                            st.success(f"🏁 **Ronda {max_rondas} completada.** Resultados finales en pantalla.")
                     with col_b:
-                        if ronda_activa < MAX_RONDAS:
+                        if ronda_activa < max_rondas:
                             if st.button(f"➡️ 6º Activar Ronda {ronda_activa + 1}", type="primary", use_container_width=True):
                                 actualizar_sesion(juego, ronda_activa=ronda_activa + 1, fase="jugando")
                                 st.session_state["seguir_ronda_activa"] = True
@@ -1413,30 +1557,33 @@ else:
                             st.rerun()
 
                 else:
-                    st.success(f"🎉 **Experimento finalizado ({MAX_RONDAS} rondas completadas).** Puedes explorar cada ronda abajo o reiniciar la partida arriba.")
+                    st.success(f"🎉 **Experimento finalizado ({max_rondas} rondas completadas).** Puedes explorar cada ronda abajo o reiniciar la partida arriba.")
 
             # --- RECUADROS INTERACTIVOS COMO BOTONES PARA ELEGIR LA RONDA A PROYECTAR ---
             st.markdown("##### 📌 Selecciona la ronda que deseas proyectar en pantalla:")
-            r_cols = st.columns(MAX_RONDAS)
-            for r_num in range(1, MAX_RONDAS + 1):
-                count_r = df_hist[df_hist["ronda"] == r_num]["participantes"].values
-                val = int(count_r[0]) if len(count_r) > 0 else 0
-                es_sel = (r_num == ronda_proy)
-                texto_alumnos = f"{val} alumno" if val == 1 else f"{val} alumnos"
+            cols_por_fila = 5
+            for inicio_r in range(1, max_rondas + 1, cols_por_fila):
+                fin_r = min(inicio_r + cols_por_fila, max_rondas + 1)
+                r_cols = st.columns(cols_por_fila)
+                for idx_c, r_num in enumerate(range(inicio_r, fin_r)):
+                    count_r = df_hist[df_hist["ronda"] == r_num]["participantes"].values
+                    val = int(count_r[0]) if len(count_r) > 0 else 0
+                    es_sel = (r_num == ronda_proy)
+                    texto_alumnos = f"{val} alumno" if val == 1 else f"{val} alumnos"
 
-                with r_cols[r_num - 1]:
-                    with st.container(border=True):
-                        st.metric(f"Ronda {r_num}", texto_alumnos)
-                        texto_btn = "👁️ Proyectando" if es_sel else f"Ver Ronda {r_num}"
-                        if st.button(
-                            texto_btn,
-                            key=f"btn_ronda_sel_{r_num}",
-                            use_container_width=True,
-                            type="primary" if es_sel else "secondary"
-                        ):
-                            st.session_state["ronda_proyectada"] = r_num
-                            st.session_state["seguir_ronda_activa"] = (r_num == ronda_activa)
-                            st.rerun()
+                    with r_cols[idx_c]:
+                        with st.container(border=True):
+                            st.metric(f"Ronda {r_num}", texto_alumnos)
+                            texto_btn = "👁️ Proyectando" if es_sel else f"Ver Ronda {r_num}"
+                            if st.button(
+                                texto_btn,
+                                key=f"btn_ronda_sel_{r_num}",
+                                use_container_width=True,
+                                type="primary" if es_sel else "secondary"
+                            ):
+                                st.session_state["ronda_proyectada"] = r_num
+                                st.session_state["seguir_ronda_activa"] = (r_num == ronda_activa)
+                                st.rerun()
 
             # --- RESULTADOS Y GRÁFICOS DE LA RONDA PROYECTADA ---
             # Se muestran automáticamente en Etapa 5 ('resultados'/'finalizado') o al consultar rondas anteriores ya cerradas
