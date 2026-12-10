@@ -1393,6 +1393,35 @@ else:
                         st.session_state["seguir_ronda_activa"] = True
                         st.rerun()
 
+        def calcular_ranking_general(df_todas):
+            """Calcula el ranking acumulado por rondas ganadas y menor distancia promedio a la meta."""
+            if df_todas.empty:
+                return pd.DataFrame()
+            df_calc = df_todas.copy()
+            df_calc["meta_ronda"] = (2.0 / 3.0) * df_calc.groupby("ronda")["decision"].transform("mean")
+            df_calc["distancia"] = (df_calc["decision"] - df_calc["meta_ronda"]).abs()
+            min_ronda = df_calc.groupby("ronda")["distancia"].transform("min")
+            df_calc["gano_ronda"] = (df_calc["distancia"] == min_ronda).astype(int)
+            df_calc["universidad"] = df_calc["universidad"].fillna("—")
+            df_calc["clave_jugador"] = df_calc["cedula"].fillna(df_calc["estudiante"])
+
+            ranking = (
+                df_calc.groupby(["clave_jugador", "estudiante", "universidad"], as_index=False)
+                .agg(
+                    rondas_ganadas=("gano_ronda", "sum"),
+                    rondas_jugadas=("ronda", "nunique"),
+                    distancia_promedio=("distancia", "mean"),
+                    distancia_total=("distancia", "sum"),
+                )
+                .sort_values(
+                    by=["rondas_ganadas", "distancia_promedio", "rondas_jugadas"],
+                    ascending=[False, True, False],
+                )
+                .reset_index(drop=True)
+            )
+            ranking.insert(0, "Puesto", range(1, len(ranking) + 1))
+            return ranking
+
         # --- PANEL EN VIVO DEL PROYECTOR (ACTUALIZACIÓN AUTOMÁTICA CADA 2 SEGUNDOS) ---
         @st.fragment(run_every=2)
         def render_panel_profesor_en_vivo(juego):
@@ -1433,6 +1462,10 @@ else:
                 df_hist = pd.read_sql_query(
                     "SELECT ronda, AVG(decision) as promedio, COUNT(DISTINCT coalesce(cedula, estudiante)) as participantes "
                     "FROM respuestas WHERE juego = ? GROUP BY ronda ORDER BY ronda",
+                    conn, params=(juego,)
+                )
+                df_todas_resp = pd.read_sql_query(
+                    "SELECT ronda, estudiante, cedula, universidad, decision FROM respuestas WHERE juego = ?",
                     conn, params=(juego,)
                 )
 
@@ -1589,6 +1622,40 @@ else:
 
                 else:
                     st.success(f"🎉 **Experimento finalizado ({max_rondas} rondas completadas).** Puedes explorar cada ronda abajo o reiniciar la partida arriba.")
+
+            # --- GANADOR GENERAL Y RANKING ACUMULADO DEL TOTAL DE RONDAS (PROYECTOR) ---
+            if fase == "finalizado" or (ronda_activa == max_rondas and fase == "resultados"):
+                df_ranking = calcular_ranking_general(df_todas_resp)
+                if not df_ranking.empty:
+                    with st.container(border=True):
+                        st.subheader(f"🏆 Ganador General del Experimento ({max_rondas} rondas)")
+                        top_ganadas = df_ranking["rondas_ganadas"].iloc[0]
+                        top_dist = df_ranking["distancia_promedio"].iloc[0]
+                        ganadores_gen = df_ranking[
+                            (df_ranking["rondas_ganadas"] == top_ganadas)
+                            & (df_ranking["distancia_promedio"] == top_dist)
+                        ]
+                        txt_gan_gen = ", ".join([
+                            f"{r['estudiante']} ({r['universidad']}) — {int(r['rondas_ganadas'])} ronda(s) ganada(s), dist. prom. {r['distancia_promedio']:.2f}"
+                            for _, r in ganadores_gen.iterrows()
+                        ])
+                        st.success(f"🥇 **Ganador(es) General(es):** {txt_gan_gen}")
+
+                        df_rank_mostrar = df_ranking[[
+                            "Puesto", "estudiante", "universidad",
+                            "rondas_ganadas", "rondas_jugadas",
+                            "distancia_promedio", "distancia_total"
+                        ]].rename(columns={
+                            "estudiante": "Estudiante",
+                            "universidad": "Universidad",
+                            "rondas_ganadas": "Rondas Ganadas",
+                            "rondas_jugadas": "Rondas Jugadas",
+                            "distancia_promedio": "Distancia Promedio",
+                            "distancia_total": "Distancia Total",
+                        })
+                        df_rank_mostrar["Distancia Promedio"] = df_rank_mostrar["Distancia Promedio"].map(lambda x: f"{x:.2f}")
+                        df_rank_mostrar["Distancia Total"] = df_rank_mostrar["Distancia Total"].map(lambda x: f"{x:.2f}")
+                        st.dataframe(df_rank_mostrar, use_container_width=True, hide_index=True)
 
             # --- RECUADROS INTERACTIVOS COMO BOTONES PARA ELEGIR LA RONDA A PROYECTAR ---
             st.markdown("##### 📌 Selecciona la ronda que deseas proyectar en pantalla:")
