@@ -377,6 +377,7 @@ UNIVERSIDADES = [
     "Escuela Politécnica Nacional",
     "Universidad de las Fuerzas Armadas",
     "Universidad San Francisco de Quito",
+    "Universidad Central del Ecuador",
 ]
 DEFAULT_APP_URL = st.secrets.get("APP_URL", "https://juego-keynes-epn.streamlit.app/")
 
@@ -1320,7 +1321,7 @@ else:
                     max_value=50,
                     value=int(estado_global["cupo_por_uni"]),
                     step=1,
-                    help=f"Por defecto: {CUPO_POR_UNI_DEFAULT} estudiantes por cada una de las {len(UNIVERSIDADES)} universidades (EPN, ESPE, USFQ)."
+                    help=f"Por defecto: {CUPO_POR_UNI_DEFAULT} estudiantes por cada una de las {len(UNIVERSIDADES)} universidades (EPN, ESPE, USFQ, UCE)."
                 )
                 if int(nuevo_cupo_uni) != int(estado_global["cupo_por_uni"]):
                     actualizar_sesion(juego, cupo_por_uni=int(nuevo_cupo_uni))
