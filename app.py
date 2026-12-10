@@ -372,12 +372,11 @@ st.markdown("""
 
 DEFAULT_MAX_RONDAS = 5
 DEFAULT_TIEMPO_REFLEXION = 60
-CUPO_POR_UNI_DEFAULT = 1
+CUPO_POR_UNI_DEFAULT = 5
 UNIVERSIDADES = [
     "Escuela Politécnica Nacional",
     "Universidad de las Fuerzas Armadas",
     "Universidad San Francisco de Quito",
-    "Universidad Central del Ecuador",
 ]
 DEFAULT_APP_URL = st.secrets.get("APP_URL", "https://juego-keynes-epn.streamlit.app/")
 
@@ -501,13 +500,13 @@ def init_db():
                 PRIMARY KEY (juego, ronda, cedula)
             )
         """)
-        conn.execute("""
+        conn.execute(f"""
             CREATE TABLE IF NOT EXISTS estado_sesion (
                 juego TEXT PRIMARY KEY,
                 ronda_activa INTEGER DEFAULT 1,
                 estado TEXT DEFAULT 'abierta',
                 fase TEXT DEFAULT 'inscripcion',
-                cupo_por_uni INTEGER DEFAULT 1,
+                cupo_por_uni INTEGER DEFAULT {CUPO_POR_UNI_DEFAULT},
                 solo_profesor_avanza INTEGER DEFAULT 0,
                 auto_avanza_migrated INTEGER DEFAULT 1,
                 max_rondas INTEGER DEFAULT 5,
@@ -794,7 +793,7 @@ def render_sala_espera_inscripcion(juego, estudiante):
         st.markdown(f"### ⏳ Sala de Espera — ¡Bienvenido/a, {estudiante}!")
         st.write(
             "Tu inscripción como representante de tu universidad fue registrada. En cuanto se inscriban "
-            "los representantes de las 4 universidades (o el profesor dé inicio a la sesión), "
+            f"los representantes de las {len(UNIVERSIDADES)} universidades (o el profesor dé inicio a la sesión), "
             "se habilitará automáticamente la **Ronda 1** en tu pantalla."
         )
         st.progress(progreso)
@@ -1277,7 +1276,7 @@ else:
     estado_global = sincronizar_estado_juego(juego)
     cupo_u_hdr = estado_global["cupo_por_uni"]
     txt_hdr = (
-        "1 estudiante por universidad (4 universidades)"
+        f"1 estudiante por universidad ({len(UNIVERSIDADES)} universidades)"
         if cupo_u_hdr == 1
         else f"{cupo_u_hdr} estudiantes por universidad ({estado_global['cupo_inscripcion']} en total)"
     )
@@ -1303,7 +1302,7 @@ else:
                     max_value=50,
                     value=int(estado_global["cupo_por_uni"]),
                     step=1,
-                    help="Por defecto: 1 estudiante por cada una de las 4 universidades (EPN, ESPE, USFQ, UCE)."
+                    help=f"Por defecto: {CUPO_POR_UNI_DEFAULT} estudiantes por cada una de las {len(UNIVERSIDADES)} universidades (EPN, ESPE, USFQ)."
                 )
                 if int(nuevo_cupo_uni) != int(estado_global["cupo_por_uni"]):
                     actualizar_sesion(juego, cupo_por_uni=int(nuevo_cupo_uni))
@@ -1444,7 +1443,7 @@ else:
                         st.write(
                             f"⏳ **Sala de espera activa:** Esperando a que se inscriba **{cupo_por_uni}** representante "
                             f"por cada una de las **{len(UNIVERSIDADES)}** universidades (**{num_inscritos} de {cupo_inscripcion}** inscritos). "
-                            "Al completarse las 4 universidades, la Ronda 1 comenzará automáticamente."
+                            f"Al completarse las {len(UNIVERSIDADES)} universidades, la Ronda 1 comenzará automáticamente."
                         )
                     with col_b:
                         txt_ini = (
