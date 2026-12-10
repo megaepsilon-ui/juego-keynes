@@ -372,7 +372,7 @@ st.markdown("""
 
 DEFAULT_MAX_RONDAS = 8
 DEFAULT_TIEMPO_REFLEXION = 60
-CUPO_POR_UNI_DEFAULT = 5
+CUPO_POR_UNI_DEFAULT = 9
 UNIVERSIDADES = [
     "Escuela Politécnica Nacional",
     "Universidad de las Fuerzas Armadas",
