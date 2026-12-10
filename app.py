@@ -1020,7 +1020,6 @@ def mostrar_resumen_final_estudiante(juego, cedula, estudiante, max_rondas=DEFAU
         if filas:
             st.subheader(f"📋 Historial completo de tus {max_rondas} rondas:")
             st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
-    st.info("👀 Observa el proyector para el análisis final de convergencia hacia el Equilibrio de Nash.")
 
 # ==============================================================================
 # BARRA LATERAL: CONFIGURACIÓN Y NAVEGACIÓN
