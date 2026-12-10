@@ -511,7 +511,8 @@ def init_db():
                 auto_avanza_migrated INTEGER DEFAULT 1,
                 max_rondas INTEGER DEFAULT {DEFAULT_MAX_RONDAS},
                 tiempo_reflexion INTEGER DEFAULT 60,
-                ronda_inicio_ts REAL DEFAULT 0
+                ronda_inicio_ts REAL DEFAULT 0,
+                inscripciones_cerradas INTEGER DEFAULT 0
             )
         """)
         # Migraciones seguras si la base de datos proviene de una versión previa
@@ -537,6 +538,8 @@ def init_db():
             conn.execute(f"ALTER TABLE estado_sesion ADD COLUMN tiempo_reflexion INTEGER DEFAULT {DEFAULT_TIEMPO_REFLEXION}")
         if "ronda_inicio_ts" not in cols_est:
             conn.execute("ALTER TABLE estado_sesion ADD COLUMN ronda_inicio_ts REAL DEFAULT 0")
+        if "inscripciones_cerradas" not in cols_est:
+            conn.execute("ALTER TABLE estado_sesion ADD COLUMN inscripciones_cerradas INTEGER DEFAULT 0")
 
 init_db()
 
@@ -547,9 +550,11 @@ def inscribir_participante(juego, cedula_in, nombre_in, universidad_in):
     """
     with get_conn() as conn:
         row_cfg = conn.execute(
-            "SELECT cupo_por_uni FROM estado_sesion WHERE juego = ?", (juego,)
+            "SELECT cupo_por_uni, fase, inscripciones_cerradas FROM estado_sesion WHERE juego = ?", (juego,)
         ).fetchone()
         cupo_uni = max(1, int(row_cfg[0])) if (row_cfg and row_cfg[0] is not None) else CUPO_POR_UNI_DEFAULT
+        fase_cfg = str(row_cfg[1] or "inscripcion") if row_cfg else "inscripcion"
+        cerradas_cfg = bool(row_cfg[2]) if (row_cfg and row_cfg[2] is not None) else False
 
         existente = conn.execute(
             "SELECT universidad FROM participantes WHERE juego = ? AND cedula = ?",
@@ -572,6 +577,8 @@ def inscribir_participante(juego, cedula_in, nombre_in, universidad_in):
             )
             return True, "Datos actualizados."
         else:
+            if cerradas_cfg or fase_cfg != "inscripcion":
+                return False, "🔒 **Las inscripciones están cerradas.** Ya no se admiten nuevos participantes. Si ya estabas inscrito, ingresa tu misma cédula para reconectarte."
             ocupados = conn.execute(
                 "SELECT COUNT(*) FROM participantes WHERE juego = ? AND universidad = ?",
                 (juego, universidad_in)
@@ -597,7 +604,7 @@ def sincronizar_estado_juego(juego):
     with get_conn() as conn:
         row = conn.execute(
             """SELECT ronda_activa, fase, cupo_por_uni, solo_profesor_avanza,
-                      max_rondas, tiempo_reflexion, ronda_inicio_ts
+                      max_rondas, tiempo_reflexion, ronda_inicio_ts, inscripciones_cerradas
                FROM estado_sesion WHERE juego = ?""",
             (juego,)
         ).fetchone()
@@ -606,13 +613,13 @@ def sincronizar_estado_juego(juego):
                 """INSERT INTO estado_sesion (
                        juego, ronda_activa, estado, fase, cupo_por_uni,
                        solo_profesor_avanza, auto_avanza_migrated,
-                       max_rondas, tiempo_reflexion, ronda_inicio_ts
+                       max_rondas, tiempo_reflexion, ronda_inicio_ts, inscripciones_cerradas
                    )
-                   VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1, ?, ?, 0)""",
+                   VALUES (?, 1, 'abierta', 'inscripcion', ?, 0, 1, ?, ?, 0, 0)""",
                 (juego, CUPO_POR_UNI_DEFAULT, DEFAULT_MAX_RONDAS, DEFAULT_TIEMPO_REFLEXION)
             )
             ronda_activa, fase, cupo_por_uni, solo_prof = 1, "inscripcion", CUPO_POR_UNI_DEFAULT, 0
-            max_rondas, tiempo_reflexion, ronda_inicio_ts = DEFAULT_MAX_RONDAS, DEFAULT_TIEMPO_REFLEXION, 0.0
+            max_rondas, tiempo_reflexion, ronda_inicio_ts, inscripciones_cerradas = DEFAULT_MAX_RONDAS, DEFAULT_TIEMPO_REFLEXION, 0.0, False
         else:
             ronda_activa = int(row[0] or 1)
             fase = str(row[1] or "inscripcion")
@@ -621,6 +628,7 @@ def sincronizar_estado_juego(juego):
             max_rondas = max(1, int(row[4] or DEFAULT_MAX_RONDAS))
             tiempo_reflexion = max(0, int(row[5]) if row[5] is not None else DEFAULT_TIEMPO_REFLEXION)
             ronda_inicio_ts = float(row[6] or 0.0)
+            inscripciones_cerradas = bool(row[7]) if row[7] is not None else False
 
         rows_uni = conn.execute(
             "SELECT universidad, COUNT(*) FROM participantes WHERE juego = ? GROUP BY universidad",
@@ -709,12 +717,13 @@ def sincronizar_estado_juego(juego):
         "tiempo_reflexion": tiempo_reflexion,
         "ronda_inicio_ts": ronda_inicio_ts,
         "reflexion_restante": reflexion_restante,
+        "inscripciones_cerradas": inscripciones_cerradas,
         "num_inscritos": num_inscritos,
         "num_respuestas": num_respuestas,
         "num_listos": num_listos,
     }
 
-def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, solo_profesor_avanza=None, max_rondas=None, tiempo_reflexion=None, ronda_inicio_ts=None):
+def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, solo_profesor_avanza=None, max_rondas=None, tiempo_reflexion=None, ronda_inicio_ts=None, inscripciones_cerradas=None):
     with get_conn() as conn:
         conn.execute(
             """INSERT INTO estado_sesion (
@@ -743,6 +752,8 @@ def actualizar_sesion(juego, ronda_activa=None, fase=None, cupo_por_uni=None, so
             conn.execute("UPDATE estado_sesion SET tiempo_reflexion = ? WHERE juego = ?", (max(0, int(tiempo_reflexion)), juego))
         if ronda_inicio_ts is not None:
             conn.execute("UPDATE estado_sesion SET ronda_inicio_ts = ? WHERE juego = ?", (float(ronda_inicio_ts), juego))
+        if inscripciones_cerradas is not None:
+            conn.execute("UPDATE estado_sesion SET inscripciones_cerradas = ? WHERE juego = ?", (1 if inscripciones_cerradas else 0, juego))
 
 def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_DEFAULT, mantener_max_rondas=DEFAULT_MAX_RONDAS, mantener_tiempo_reflexion=DEFAULT_TIEMPO_REFLEXION):
     with get_conn() as conn:
@@ -770,7 +781,8 @@ def reiniciar_juego_db(juego, borrar_todo=False, mantener_cupo_uni=CUPO_POR_UNI_
                    solo_profesor_avanza = 0,
                    max_rondas = excluded.max_rondas,
                    tiempo_reflexion = excluded.tiempo_reflexion,
-                   ronda_inicio_ts = 0""",
+                   ronda_inicio_ts = 0,
+                   inscripciones_cerradas = 0""",
             (juego, max(1, int(mantener_cupo_uni)), max(1, int(mantener_max_rondas)), max(0, int(mantener_tiempo_reflexion)))
         )
 
@@ -1101,10 +1113,16 @@ if rol == "👨‍🎓 Estudiante":
             cupo_u = estado_actual["cupo_por_uni"]
             txt_cupo_u = "1 estudiante por universidad" if cupo_u == 1 else f"{cupo_u} estudiantes por universidad"
             st.subheader("1️⃣ Inscripción de Representante por Universidad")
-            st.write(
-                f"Registra tus datos para ingresar al experimento. **Restricción activa: {txt_cupo_u}** "
-                f"(Inscritos: **{estado_actual['num_inscritos']} / {estado_actual['cupo_inscripcion']}**)."
-            )
+            if estado_actual["inscripciones_cerradas"] or estado_actual["fase"] != "inscripcion":
+                st.warning(
+                    "🔒 **Las inscripciones están cerradas.** Ya no se admiten nuevos participantes. "
+                    "Si ya te habías inscrito antes, ingresa tu misma cédula para reconectarte."
+                )
+            else:
+                st.write(
+                    f"Registra tus datos para ingresar al experimento. **Restricción activa: {txt_cupo_u}** "
+                    f"(Inscritos: **{estado_actual['num_inscritos']} / {estado_actual['cupo_inscripcion']}**)."
+                )
 
             # Mostrar disponibilidad en vivo de cada universidad
             with st.container(border=True):
@@ -1440,19 +1458,33 @@ else:
                     st.progress(prog_ins)
                     col_a, col_b = st.columns([2, 1])
                     with col_a:
-                        st.write(
-                            f"⏳ **Sala de espera activa:** Esperando a que se inscriba **{cupo_por_uni}** representante "
-                            f"por cada una de las **{len(UNIVERSIDADES)}** universidades (**{num_inscritos} de {cupo_inscripcion}** inscritos). "
-                            f"Al completarse las {len(UNIVERSIDADES)} universidades, la Ronda 1 comenzará automáticamente."
-                        )
+                        if s["inscripciones_cerradas"]:
+                            st.warning(
+                                f"🔒 **Inscripciones cerradas manualmente** ({num_inscritos} de {cupo_inscripcion} inscritos). "
+                                "No se admiten nuevos alumnos; puedes iniciar la Ronda 1 cuando estés listo o reabrir inscripciones."
+                            )
+                        else:
+                            st.write(
+                                f"⏳ **Sala de espera activa:** Esperando a que se inscriba **{cupo_por_uni}** representante "
+                                f"por cada una de las **{len(UNIVERSIDADES)}** universidades (**{num_inscritos} de {cupo_inscripcion}** inscritos). "
+                                f"Al completarse las {len(UNIVERSIDADES)} universidades, la Ronda 1 comenzará automáticamente."
+                            )
                     with col_b:
+                        if not s["inscripciones_cerradas"]:
+                            if st.button("🔒 Cerrar inscripciones", type="secondary", use_container_width=True):
+                                actualizar_sesion(juego, inscripciones_cerradas=True)
+                                st.rerun()
+                        else:
+                            if st.button("🔓 Reabrir inscripciones", type="secondary", use_container_width=True):
+                                actualizar_sesion(juego, inscripciones_cerradas=False)
+                                st.rerun()
                         txt_ini = (
                             f"▶️ Iniciar Ronda 1 ahora (con {num_inscritos} inscritos)"
                             if num_inscritos > 0
                             else "▶️ Iniciar Ronda 1 manualmente"
                         )
                         if st.button(txt_ini, type="primary", use_container_width=True):
-                            actualizar_sesion(juego, ronda_activa=1, fase="jugando")
+                            actualizar_sesion(juego, ronda_activa=1, fase="jugando", inscripciones_cerradas=True)
                             st.session_state["seguir_ronda_activa"] = True
                             st.session_state["ronda_proyectada"] = 1
                             st.rerun()
