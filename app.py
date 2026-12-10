@@ -370,7 +370,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-DEFAULT_MAX_RONDAS = 5
+DEFAULT_MAX_RONDAS = 8
 DEFAULT_TIEMPO_REFLEXION = 60
 CUPO_POR_UNI_DEFAULT = 5
 UNIVERSIDADES = [
@@ -509,7 +509,7 @@ def init_db():
                 cupo_por_uni INTEGER DEFAULT {CUPO_POR_UNI_DEFAULT},
                 solo_profesor_avanza INTEGER DEFAULT 0,
                 auto_avanza_migrated INTEGER DEFAULT 1,
-                max_rondas INTEGER DEFAULT 5,
+                max_rondas INTEGER DEFAULT {DEFAULT_MAX_RONDAS},
                 tiempo_reflexion INTEGER DEFAULT 60,
                 ronda_inicio_ts REAL DEFAULT 0
             )
@@ -1316,7 +1316,7 @@ else:
                     max_value=30,
                     value=int(estado_global["max_rondas"]),
                     step=1,
-                    help="Total de rondas de la partida (por defecto 5). Puedes aumentarlo para extender la duración del juego."
+                    help=f"Total de rondas de la partida (por defecto {DEFAULT_MAX_RONDAS}). Puedes aumentarlo para extender la duración del juego."
                 )
                 if int(nuevas_max_rondas) != int(estado_global["max_rondas"]):
                     actualizar_sesion(juego, max_rondas=int(nuevas_max_rondas))
